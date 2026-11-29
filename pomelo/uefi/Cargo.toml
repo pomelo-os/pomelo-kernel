@@ -1,0 +1,22 @@
+[package]
+name = "pomelo-efi"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "UEFI loader for the Pomelo kernel: gathers firmware facts, loads kernel.elf, exits boot services"
+
+# Its own workspace: this crate is built for x86_64-unknown-uefi, the kernel for x86_64-unknown-none.
+[workspace]
+
+[[bin]]
+name = "pomelo-efi"
+path = "src/main.rs"
+test = false
+bench = false
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+overflow-checks = true
