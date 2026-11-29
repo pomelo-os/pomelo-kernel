@@ -1,0 +1,30 @@
+[package]
+name = "pomelo-arm64"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Pomelo OS kernel, aarch64 port, phase 1 (minimal boot on QEMU virt; see docs/arm64.md)"
+
+[[bin]]
+name = "pomelo-arm64"
+path = "src/main.rs"
+test = false
+bench = false
+
+# A package of its own (not part of the x86_64 kernel package one directory up): the x86 build never sees it.
+[workspace]
+
+# No dependencies: own code only, plus ../src/mm/heap.rs of the x86_64 kernel included by path (src/mm/mod.rs).
+[dependencies]
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+debug = true
+overflow-checks = true
+lto = true
+codegen-units = 1
