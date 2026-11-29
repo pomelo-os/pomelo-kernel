@@ -19,7 +19,7 @@ Pomelo OS 是以 Rust 撰寫、相容 Linux 系統呼叫 ABI 的 x86_64 作業�
 | `pomelo/user/wifihost/`、`pomelo/user/drvhost/` | **GPL-2.0-only** | 執行 Linux 的 cfg80211/mac80211（GPL-2.0） |
 | 其他 `pomelo/user/`（系統程式與測試） | GPL-2.0-only | 與核心同一個授權 |
 | Windows 相容層 `pomelo/nt-user/` | **MIT** | 見 `pomelo/nt-user/LICENSE-MIT` |
-| `pomelo/tools/`、`pomelo/docs/` | **尚未授權** | 目前不發佈；未授權前請勿散布 |
+
 
 從 Linux 或其他專案移植的檔案，保留原作者的版權與授權聲明，沒有改寫成本團隊的標頭（例如 `pomelo/src/drivers/r8168.rs`、部分 `pomelo/user/drvhost/`、`pomelo/user/wifihost/`）。
 
