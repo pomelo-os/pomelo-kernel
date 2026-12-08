@@ -2741,6 +2741,11 @@ fn vm_limit_ok(p: &Process, mm: &crate::mm::vm::AddressSpace, extra: u64, data: 
 fn sys_prctl(p: &Process, option: u64, arg: u64) -> SysResult {
     const PR_SET_DUMPABLE: u64 = 4;
     const PR_GET_DUMPABLE: u64 = 3;
+    const PR_GET_KEEPCAPS: u64 = 7;
+    const PR_SET_KEEPCAPS: u64 = 8;
+    const PR_CAPBSET_READ: u64 = 23;
+    const PR_CAPBSET_DROP: u64 = 24;
+    const PR_CAP_AMBIENT: u64 = 47;
     const PR_SET_NAME: u64 = 15;
     const PR_GET_NAME: u64 = 16;
     /// Pomelo private: arg 1 = allow this process (and its children, across fork and exec) writable+executable anonymous
@@ -2755,6 +2760,13 @@ fn sys_prctl(p: &Process, option: u64, arg: u64) -> SysResult {
             Ok(0)
         }
         PR_GET_DUMPABLE => Ok(p.dumpable.load(core::sync::atomic::Ordering::Relaxed) as u64),
+        // There is no capability model (privilege is euid == 0, see sys_capget), so these only have to succeed the way libcap/iputils ping expect:
+        // ping calls prctl(PR_SET_KEEPCAPS) before dropping privileges and exits on an error.  KEEPCAPS is accepted but not remembered (reads back 0).
+        PR_SET_KEEPCAPS => if arg > 1 { Err(EINVAL) } else { Ok(0) },
+        PR_GET_KEEPCAPS => Ok(0),
+        PR_CAPBSET_READ => if arg <= 40 { Ok(1) } else { Err(EINVAL) },
+        PR_CAPBSET_DROP => if arg <= 40 { Ok(0) } else { Err(EINVAL) },
+        PR_CAP_AMBIENT => Ok(0), // is_set/raise/lower/clear_all: no ambient set exists, every operation succeeds and reads as empty
         PR_POMELO_ALLOW_WX => {
             let mut mm = p.mm.lock();
             let mm = mm.as_mut().ok_or(EFAULT)?;
