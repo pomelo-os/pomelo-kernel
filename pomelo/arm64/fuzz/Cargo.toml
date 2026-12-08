@@ -1,0 +1,17 @@
+[package]
+name = "pomelo-arm64-fdt-fuzz"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Host-side mutation fuzzer for the aarch64 kernel's device tree parser (arm64/src/fdt.rs, platform.rs)"
+
+# A host program: build with `--target <host triple>` (the Makefile does), because the directory above
+# configures the bare-metal aarch64 target.
+[workspace]
+
+[dependencies]
+
+[profile.release]
+opt-level = 2
+overflow-checks = true
+debug-assertions = true

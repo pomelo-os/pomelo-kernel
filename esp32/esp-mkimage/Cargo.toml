@@ -1,0 +1,10 @@
+[package]
+name = "esp-mkimage"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Host tool: ELF32 RISC-V -> ESP app image for the ESP-IDF second-stage bootloader; also partition table generator"
+
+[dependencies]
+esp-boot = { path = "../esp-boot" }
+esp-regs = { path = "../esp-regs" }

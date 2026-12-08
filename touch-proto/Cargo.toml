@@ -1,0 +1,12 @@
+[package]
+name = "touch-proto"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Capacitive touch controller protocols (Goodix GT9xx, FocalTech FT5x06, Raspberry Pi FT5406 shared memory), multitouch protocol-B tracker, coordinate transform / calibration, scripted mock controllers. no_std + alloc, architecture independent, host-testable"
+
+[dependencies]
+i2c-core = { path = "../i2c-core" }
+
+[profile.release]
+overflow-checks = true

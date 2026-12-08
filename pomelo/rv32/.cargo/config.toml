@@ -1,0 +1,7 @@
+# Default: the ESP32-C3 class (RV32IMC, no atomics).  The other ESP targets: --target riscv32imac-unknown-none-elf (C5/C6),
+# riscv32imafc-unknown-none-elf (P4).  Linking uses rustc's bundled rust-lld (no gcc); build.rs adds -T linker.ld.
+[build]
+target = "riscv32imc-unknown-none-elf"
+
+[target.'cfg(target_arch = "riscv32")']
+rustflags = ["-C", "relocation-model=static", "-C", "force-frame-pointers=yes", "-C", "link-arg=--no-relax"]

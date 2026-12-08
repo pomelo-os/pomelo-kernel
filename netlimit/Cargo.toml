@@ -1,0 +1,11 @@
+[package]
+name = "netlimit"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Defensive network primitives for kernels: token buckets, SYN cookies (SipHash-2-4), bounded tables, ARP update policy. no_std + alloc, zero dependencies"
+
+[dependencies]
+
+[profile.release]
+overflow-checks = true

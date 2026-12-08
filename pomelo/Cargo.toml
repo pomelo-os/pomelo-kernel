@@ -1,0 +1,43 @@
+[package]
+name = "pomelo-kernel"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "The Pomelo OS kernel: memory-safe, written in Rust, Linux-ABI compatible"
+
+[[bin]]
+name = "pomelo"
+path = "src/main.rs"
+test = false
+bench = false
+
+# No external dependencies on purpose: the whole trusted computing base is in this tree.
+[dependencies]
+pomelofs = { path = "../pomelofs" }
+lvm2 = { path = "../lvm2" }
+tpm2 = { path = "../tpm2" }
+partparse = { path = "../partparse" }
+ntfs-ro = { path = "../ntfs-ro" }
+hfsplus-ro = { path = "../hfsplus-ro" }
+btrfs-ro = { path = "../btrfs-ro" }
+squashfs-ro = { path = "../squashfs-ro" }
+iso9660-ro = { path = "../iso9660-ro" }
+# The TCP/IP stack (IPv4, ARP, ICMP, UDP, TCP, DHCP); the kernel supplies the NIC, sockets and blocking.
+smoltcp = { version = "0.11", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "proto-ipv6", "proto-dhcpv4", "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4", "proto-ipv4-fragmentation", "fragmentation-buffer-size-4096", "reassembly-buffer-size-4096", "reassembly-buffer-count-2", "iface-max-addr-count-8", "iface-neighbor-cache-count-8"] }
+
+[features]
+# Big-kernel-lock profiler (docs/BKL-PROFILE.md): per-syscall / per-trap hold and wait statistics in /proc/pomelo_bklprof.
+# Off by default; the default build contains none of it.
+bklprof = []
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+debug = true
+overflow-checks = true   # integer overflow is a bug class we refuse to ship silently
+lto = true
+codegen-units = 1

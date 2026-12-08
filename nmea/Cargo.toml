@@ -1,0 +1,11 @@
+[package]
+name = "nmea"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "NMEA 0183 parser (GGA RMC GSA GSV VTG GLL) with a chunk-fed line assembler and a fix aggregate: no_std + alloc, no floats, architecture independent, host-testable"
+
+[dependencies]
+
+[profile.release]
+overflow-checks = true

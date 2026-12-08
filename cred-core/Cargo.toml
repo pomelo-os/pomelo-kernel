@@ -1,0 +1,10 @@
+[package]
+name = "cred-core"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Pomelo OS: pure credential logic (capability sets, permission bits, per-uid resource accounting); no_std, no dependencies"
+
+[workspace]
+
+[dependencies]

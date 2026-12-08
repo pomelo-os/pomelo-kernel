@@ -1,0 +1,11 @@
+[package]
+name = "bt-hci"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Bluetooth HCI over H4 (UART): packet framing, command builders, event parsers, controller init state machine, Broadcom/Cypress patchram (.hcd). no_std + alloc, no unsafe, host-testable"
+
+[dependencies]
+
+[profile.release]
+overflow-checks = true   # as in the kernel: arithmetic overflow must surface in tests

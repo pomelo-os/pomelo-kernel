@@ -1,0 +1,35 @@
+[package]
+name = "pomelo-rv32"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Pomelo OS kernel, RISC-V rv32 no-MMU port (ESP32-C3/C5/C6/P4 class); verified on QEMU virt only (docs/RV32.md)"
+build = "build.rs"
+
+[[bin]]
+name = "pomelo-rv32"
+path = "src/main.rs"
+test = false
+bench = false
+
+[workspace]
+
+[features]
+default = ["chip-qemu-virt"]
+# One chip feature selects chips/<name>.x (memory map) and src/chip/<name>.rs (peripherals).  Another agent adds the ESP ones.
+chip-qemu-virt = []
+
+[dependencies]
+cred-core = { path = "../../cred-core" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+debug = true
+overflow-checks = true
+lto = true
+codegen-units = 1

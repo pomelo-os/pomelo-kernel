@@ -1,0 +1,18 @@
+[package]
+name = "pomelo-rv32-utest"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "U-mode test image for the Pomelo rv32 kernel: one position-dependent no_std binary linked at ORIGIN(UTEXT), no writable statics"
+
+[workspace]
+
+[dependencies]
+
+[profile.dev]
+panic = "abort"
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1

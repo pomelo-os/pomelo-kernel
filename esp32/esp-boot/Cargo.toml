@@ -1,0 +1,9 @@
+[package]
+name = "esp-boot"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "ESP app-image format (header, segments, checksum, SHA-256), partition table parser/generator (MD5 entry), FlashDev boundary trait. no_std + alloc, panic-free on untrusted input"
+
+[dependencies]
+esp-regs = { path = "../esp-regs" }

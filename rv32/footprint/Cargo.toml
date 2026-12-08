@@ -1,0 +1,30 @@
+[package]
+name = "rv32-footprint"
+version = "0.1.0"
+edition = "2024"
+description = "One tiny riscv32imc binary per crate (generic code instantiated with its mocks) so `size` shows what a firmware would link. See tools/footprint-bins.sh"
+
+[workspace]
+
+[dependencies]
+bt-hci = { path = "../../bt-hci" }
+emmc-proto = { path = "../../emmc-proto" }
+fuse-proto = { path = "../../fuse-proto" }
+i2c-core = { path = "../../i2c-core" }
+ir-decode = { path = "../../ir-decode" }
+netlimit = { path = "../../netlimit" }
+nmea = { path = "../../nmea" }
+ntfs-ro = { path = "../../ntfs-ro" }
+sd-proto = { path = "../../sd-proto" }
+squashfs-ro = { path = "../../squashfs-ro" }
+touch-proto = { path = "../../touch-proto" }
+wifi-fullmac = { path = "../../wifi-fullmac" }
+cred-core = { path = "../../cred-core" }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+overflow-checks = true
+lto = true
+codegen-units = 1
+debug = false

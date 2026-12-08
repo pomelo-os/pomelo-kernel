@@ -1,0 +1,11 @@
+[package]
+name = "ir-decode"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Infrared remote control protocols: pulse/space decoders and encoders (NEC, RC-5, RC-6 mode 0, Sony SIRC), streaming decoder, keymap. no_std + alloc, architecture independent, host-testable"
+
+[dependencies]
+
+[profile.release]
+overflow-checks = true

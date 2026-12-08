@@ -1,0 +1,34 @@
+[package]
+name = "rv32-harness"
+version = "0.1.0"
+edition = "2024"
+description = "Runs hostile-input tests of the no_std protocol crates on a REAL 32-bit RISC-V core (tools/rv32emu, a small RV32IMC emulator): usize is 32 bits, overflow checks on."
+
+[workspace]
+
+[dependencies]
+bt-hci = { path = "../../bt-hci" }
+cred-core = { path = "../../cred-core" }
+emmc-proto = { path = "../../emmc-proto" }
+fuse-proto = { path = "../../fuse-proto" }
+i2c-core = { path = "../../i2c-core" }
+ir-decode = { path = "../../ir-decode" }
+netlimit = { path = "../../netlimit" }
+nmea = { path = "../../nmea" }
+ntfs-ro = { path = "../../ntfs-ro" }
+sd-proto = { path = "../../sd-proto" }
+squashfs-ro = { path = "../../squashfs-ro" }
+touch-proto = { path = "../../touch-proto" }
+wifi-fullmac = { path = "../../wifi-fullmac" }
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+overflow-checks = true
+debug = false
+lto = true
+codegen-units = 1
+[profile.dev]
+panic = "abort"
+overflow-checks = true
+opt-level = 1

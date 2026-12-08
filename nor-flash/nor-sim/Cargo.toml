@@ -1,0 +1,10 @@
+[package]
+name = "nor-sim"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "NOR flash support for Pomelo (nor-sim): no_std, zero dependencies, architecture independent"
+
+[dependencies]
+nor-core = { path = "../nor-core" }
+spi-nor = { path = "../spi-nor" }
