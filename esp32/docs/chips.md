@@ -34,8 +34,8 @@ to the whole table; cells marked `?` are ones I am notably unsure of.  Register-
 Practical notes for the kernel:
 * The C3 has no atomic instructions: `core::sync::atomic` operations do not exist on `riscv32imc`.  Use IRQ-off critical
   sections (single core) or `cfg(target_has_atomic)` fallbacks.  C5/C6 are single HP core.  P4 is dual-core, so the kernel
-  needs real atomics/IPI there; this repo does not provide SMP bring-up.
+  needs real atomics/IPI there; the kernel's two-hart support (big kernel lock, IPIs, per-hart PMP) is tested on QEMU virt only, the P4 side is compile-only (docs/P4.md).
 * `riscv32imafc` for the P4 implies the hard-float ABI: the kernel must save/restore F registers on context switch for tasks
-  that use floating point (or keep `mstatus.FS` off and trap).
+  that use floating point (or keep `mstatus.FS` off and trap).  The kernel does it lazily (FS Off until first use, save only if Dirty): `pomelo/rv32/src/fpu.rs`.
 * Wi-Fi/BLE/802.15.4 need Espressif's closed-source radio blobs and are out of scope here.  The only radio-related item that
   matters now is that running the radio is also what makes the RNG a true RNG.

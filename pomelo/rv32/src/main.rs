@@ -9,7 +9,12 @@
 
 extern crate alloc;
 
-core::arch::global_asm!(include_str!("boot.S"));
+core::arch::global_asm!(
+    include_str!("boot.S"),
+    fp = const cfg!(pomelo_fpu) as usize,
+    smp = const (chip::NUM_HARTS > 1) as usize,
+    nharts = const chip::NUM_HARTS
+);
 
 #[macro_use]
 mod console;
@@ -19,15 +24,23 @@ mod csr;
 mod heap;
 mod ipc;
 mod ktest;
+mod ktest_p4;
+mod fpu;
 mod pmp;
+mod psram;
 mod sched;
 mod sec;
+mod smp;
 mod sync;
 mod syscall;
 mod task;
 mod trap;
 mod uaccess;
 mod vfs;
+// ---- storage (BEGIN) ----
+mod stor_ktest;
+mod storage;
+// ---- storage (END) ----
 
 /// Linux error numbers: the x86_64 kernel's file, shared unchanged (as the arm64 port does).
 #[path = "../../src/errno.rs"]
@@ -50,12 +63,15 @@ extern "C" fn rust_main() -> ! {
     // Time zero for the boot measurement: first instruction of Rust code (the asm prologue is ~20 instructions + the bss loop).
     BOOT_T0.store(chip::timer_now() as u32, Ordering::Relaxed);
     BOOT_I0.store(chip::instret(), Ordering::Relaxed);
+    chip::early_init();
     chip::console_init();
+    fpu::boot_init();
     // SAFETY: linker-provided symbols; the heap region is unused RAM between .bootstack and the end of RAM.
     unsafe {
         let (s, e) = (core::ptr::addr_of!(__heap_start) as usize, core::ptr::addr_of!(__heap_end) as usize);
         heap::HEAP.init(s, e);
     }
+    let psram_bytes = psram::init_heap();
     pmp::init();
     sec::rng::mix();
     let pi = pmp::info();
@@ -72,7 +88,22 @@ extern "C" fn rust_main() -> ! {
     // SAFETY: only the linker symbols' addresses are used.
     let (ts, te) = unsafe { (core::ptr::addr_of!(__ktext_start) as usize, core::ptr::addr_of!(__ktext_end) as usize) };
     println!("kernel text+rodata {:#x}..{:#x} locked R-X in PMP; user image {} bytes", ts, te, sched::user_image().1);
+    println!(
+        "config: lock {}, FPU {}, harts {}, PSRAM {} KiB",
+        sync::LOCK_KIND,
+        if chip::HAS_FPU { "lazy-FS" } else { "none" },
+        chip::NUM_HARTS,
+        psram_bytes / 1024
+    );
     sched::init(heap::HEAP.free_bytes());
+    let (bi, bt) = (chip::instret(), chip::timer_now() as u32);
+    let online = smp::bring_up();
+    // the wait for the other harts is not boot work of this hart: keep the boot measurement comparable with the single-hart builds
+    BOOT_I0.store(BOOT_I0.load(Ordering::Relaxed).wrapping_add(chip::instret().wrapping_sub(bi)), Ordering::Relaxed);
+    BOOT_T0.store(BOOT_T0.load(Ordering::Relaxed).wrapping_add((chip::timer_now() as u32).wrapping_sub(bt)), Ordering::Relaxed);
+    if chip::NUM_HARTS > 1 {
+        println!("smp: {online} of {} harts online", chip::NUM_HARTS);
+    }
     // 1) the first user task, 2) the kernel self-test thread
     match sched::spawn_user("init", 0, 0, 0, 0, 0, task::ROOT) {
         Ok(pid) => println!("init: pid {pid}"),

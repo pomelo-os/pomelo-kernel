@@ -7,6 +7,8 @@
 //! exist on riscv32imc), no allocation in the scheduling path.  SMP plan (P4, 2 harts, A extension): per-hart `cur`/idle, one
 //! global Spinlock<Sched> taken in schedule()/wake() and released by the next task (arm64 `lock_leak` idea), IPI via CLINT msip.
 use crate::chip;
+use crate::chip::NUM_HARTS;
+use crate::smp;
 use crate::csr::{self, MSTATUS_MPIE, MSTATUS_MPP};
 use crate::errno::*;
 use crate::pmp::{self, PmpImage};
@@ -14,7 +16,7 @@ use crate::abi::KILLED_BASE;
 use crate::sec::{self, Ev};
 use crate::task::*;
 use crate::trap::{FRAME_SIZE, TrapFrame};
-use alloc::alloc::{Layout, alloc, alloc_zeroed, dealloc};
+use alloc::alloc::{Layout, alloc, dealloc};
 use core::cell::UnsafeCell;
 
 pub const HZ: u64 = 100;
@@ -30,16 +32,17 @@ unsafe extern "C" {
 
 pub struct Sched {
     pub tasks: [Task; MAX_TASKS],
-    pub cur: usize,
+    /// Slot of the task each hart is running (slot h = idle task of hart h).
+    curs: [usize; NUM_HARTS],
     next_pid: u32,
     ticks: u64,
-    next_tick: u64,
+    next_tick: [u64; NUM_HARTS],
     pub preempts: u32,
     pub switches: u32,
     /// Bit i set = task i is Ready (idle, bit 0, is never queued).  Kept in step with `state` at every transition.
     ready: u32,
-    last: usize,
-    loaded: *const PmpImage,
+    last: [usize; NUM_HARTS],
+    loaded: [*const PmpImage; NUM_HARTS],
     pub uimage_len: usize,
 }
 struct Global(UnsafeCell<Sched>);
@@ -47,17 +50,49 @@ struct Global(UnsafeCell<Sched>);
 unsafe impl Sync for Global {}
 static S: Global = Global(UnsafeCell::new(Sched {
     tasks: [TASK_FREE; MAX_TASKS],
-    cur: 0,
+    curs: idle_init(),
     next_pid: 1,
     ticks: 0,
-    next_tick: 0,
+    next_tick: [0; NUM_HARTS],
     preempts: 0,
     switches: 0,
     ready: 0,
-    last: usize::MAX,
-    loaded: core::ptr::null(),
+    last: [usize::MAX; NUM_HARTS],
+    loaded: [core::ptr::null(); NUM_HARTS],
     uimage_len: 0,
 }));
+
+impl Sched {
+    /// Slot of the task running on the calling hart.
+    #[inline]
+    pub fn cur(&self) -> usize {
+        self.curs[csr::hart()]
+    }
+    /// This hart's PMP just got `img` loaded (a task changed its own image): cache it for this hart only.
+    pub fn set_loaded(&mut self, img: &PmpImage) {
+        self.loaded[csr::hart()] = img;
+    }
+    /// Forget the PMP image cached on every hart (an image changed or a slot was reused).
+    pub fn invalidate_loaded(&mut self) {
+        self.loaded = [core::ptr::null(); NUM_HARTS];
+    }
+}
+
+const fn idle_init() -> [usize; NUM_HARTS] {
+    let mut a = [0; NUM_HARTS];
+    let mut i = 0;
+    while i < NUM_HARTS {
+        a[i] = i;
+        i += 1;
+    }
+    a
+}
+
+/// The calling hart's idle slot.
+#[inline]
+fn idle_slot() -> usize {
+    csr::hart()
+}
 
 /// The scheduler state.
 ///
@@ -89,7 +124,7 @@ pub unsafe fn cur() -> &'static mut Task {
     // SAFETY: caller contract.
     unsafe {
         let s = sched();
-        &mut s.tasks[s.cur]
+        &mut s.tasks[s.cur()]
     }
 }
 
@@ -102,14 +137,30 @@ pub fn init(heap_free: usize) {
     t.pid = 0;
     t.name = *b"idle\0\0\0\0";
     t.kstack = core::ptr::addr_of!(__stack_bottom) as usize;
-    s.cur = 0;
+    s.curs[0] = 0;
     s.uimage_len = (core::ptr::addr_of!(__utext_end) as usize) - (core::ptr::addr_of!(__utext_start) as usize);
-    s.next_tick = chip::timer_now() + TICK_PERIOD;
-    chip::timer_arm(s.next_tick);
+    s.next_tick[0] = chip::timer_now() + TICK_PERIOD;
+    chip::timer_arm(s.next_tick[0]);
+}
+
+/// A secondary hart announces itself: its idle task (slot = hart id, running on `stack`) becomes current, its tick starts.
+/// Called with the kernel lock held, on that hart.
+pub fn init_secondary(stack: usize) {
+    // SAFETY: kernel lock held, MIE masked.
+    let s = unsafe { sched() };
+    let h = csr::hart();
+    let t = &mut s.tasks[h];
+    t.state = State::Running;
+    t.pid = 0;
+    t.name = *b"idle\0\0\0\0";
+    t.kstack = stack;
+    s.curs[h] = h;
+    s.next_tick[h] = chip::timer_now() + TICK_PERIOD;
+    chip::timer_arm(s.next_tick[h]);
 }
 
 fn find_free(s: &Sched) -> Option<usize> {
-    (1..MAX_TASKS).find(|&i| s.tasks[i].state == State::Free)
+    (NUM_HARTS..MAX_TASKS).find(|&i| s.tasks[i].state == State::Free)
 }
 
 /// Build a kernel stack whose first "return" goes to ret_from_fork -> trap_exit with `frame`.
@@ -142,7 +193,9 @@ fn new_task(s: &mut Sched, i: usize, name: &str, user: bool, parent: u32, cred: 
     let t = &mut s.tasks[i];
     *t = TASK_FREE;
     t.state = State::Ready;
+    t.kdepth = 1; // a fresh task is created inside the kernel critical section; finish_switch_first leaves it
     s.ready |= 1 << i;
+    smp::kick_idle(s.curs);
     t.pid = pid;
     t.parent = parent;
     t.user = user;
@@ -229,8 +282,9 @@ pub fn spawn_user(name: &str, prog: usize, arg: usize, stack: usize, arena: usiz
         // memory block: GUARD | stack | arena, zeroed (no data leaks between tasks)
         let blk_size = GUARD + stack + arena;
         let layout = Layout::from_size_align(blk_size, 16).map_err(|_| EINVAL)?;
-        // SAFETY: non-zero size.
-        let blk = unsafe { alloc_zeroed(layout) } as usize;
+        // Policy (docs/P4.md section 5): the kernel stack and every kernel structure stay in SRAM; the user block (stack + arena) goes to
+        // PSRAM when there is one and the arena is large (>= psram::MIN_ARENA), else SRAM.  Zeroed in both cases.
+        let blk = crate::heap::HEAP.alloc_task_block(layout, crate::psram::prefer(arena)) as usize;
         if blk == 0 {
             sec::audit(Ev::Limit, parent_pid, 3, blk_size as u32);
             return Err(ENOMEM);
@@ -274,7 +328,7 @@ pub fn spawn_user(name: &str, prog: usize, arg: usize, stack: usize, arena: usiz
         let caps = cred_core::caps::after_exec(&cred.caps, cred.uid, cred.uid, true);
         new_task(s, i, name, true, parent_pid, Cred { caps, ..cred }, kb, ksp);
         s.tasks[i].mem = mem;
-        s.loaded = core::ptr::null();
+        s.invalidate_loaded();
         s.tasks[i].detached = parent_pid == 0;
         sec::audit(Ev::Spawn, parent_pid, s.tasks[i].pid, cred.uid);
         Ok(s.tasks[i].pid)
@@ -303,8 +357,9 @@ fn free_task(t: &mut Task) {
 fn finish_switch() {
     // SAFETY: called with MIE masked in the freshly resumed context.
     let s = unsafe { sched() };
-    let l = s.last;
-    s.last = usize::MAX;
+    let h = csr::hart();
+    let l = s.last[h];
+    s.last[h] = usize::MAX;
     if l < MAX_TASKS && s.tasks[l].state == State::Zombie && s.tasks[l].detached {
         free_task(&mut s.tasks[l]);
     }
@@ -312,6 +367,8 @@ fn finish_switch() {
 #[unsafe(no_mangle)]
 extern "C" fn finish_switch_first() {
     finish_switch();
+    // a fresh task starts with the kernel lock depth it was created with (1): its first "return" is the end of the critical section
+    smp::klock_leave();
     // SAFETY: MIE masked in this context.
     let t = unsafe { cur() };
     static SEEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -323,13 +380,16 @@ extern "C" fn finish_switch_first() {
     }
 }
 
+/// Bits of the idle slots (one per hart; never queued).
+const IDLE_MASK: u32 = (1 << NUM_HARTS) - 1;
+
 fn pick(s: &Sched) -> usize {
     // round robin without a loop: the next ready bit above `cur`, else the lowest ready bit; idle (0) if none
-    let m = s.ready & !1;
+    let m = s.ready & !IDLE_MASK;
     if m == 0 {
-        return 0;
+        return idle_slot();
     }
-    let above = m & (u32::MAX << (s.cur + 1));
+    let above = m & (u32::MAX << (s.cur() + 1));
     (if above != 0 { above } else { m }).trailing_zeros() as usize
 }
 
@@ -337,8 +397,9 @@ fn pick(s: &Sched) -> usize {
 pub fn schedule() {
     // SAFETY: MIE masked by contract.
     let s = unsafe { sched() };
-    let prev = s.cur;
-    if prev != 0 {
+    let h = csr::hart();
+    let prev = s.cur();
+    if prev >= NUM_HARTS {
         // SAFETY: kstack is our allocation (or boot stack for idle).
         let c = unsafe { (s.tasks[prev].kstack as *const u32).read() };
         if c != KCANARY {
@@ -355,22 +416,26 @@ pub fn schedule() {
     if next == prev {
         return;
     }
-    s.cur = next;
+    crate::fpu::switch_out(&mut s.tasks[prev]);
+    s.curs[h] = next;
     s.switches = s.switches.wrapping_add(1);
-    s.last = prev;
+    s.last[h] = prev;
     let img: *const PmpImage = if s.tasks[next].user { &s.tasks[next].mem.pmp } else { core::ptr::null() };
     // user tasks: their PMP image.  Kernel threads: nothing to load, unless Smepmp MML is on (then stale user entries would
     // also confine M-mode), in which case the kernel-only image is loaded.
     if img.is_null() {
-        if pmp::smepmp() && !s.loaded.is_null() {
+        if pmp::smepmp() && !s.loaded[h].is_null() {
             pmp::load(&pmp::empty());
-            s.loaded = core::ptr::null();
+            s.loaded[h] = core::ptr::null();
         }
-    } else if img != s.loaded {
+    } else if img != s.loaded[h] {
         // SAFETY: img points into the static task table.
         pmp::load(unsafe { &*img });
-        s.loaded = img;
+        s.loaded[h] = img;
     }
+    // kernel-lock recursion depth travels with the task (smp.rs); a no-op on one hart
+    let nd = s.tasks[next].kdepth;
+    smp::swap_depth(&mut s.tasks[prev].kdepth, nd);
     let save: *mut usize = &mut s.tasks[prev].ksp;
     let nsp = s.tasks[next].ksp;
     // SAFETY: nsp was produced by make_kstack or a previous cpu_switch of that task.
@@ -390,12 +455,23 @@ pub fn task_name(t: &Task) -> &str {
 pub fn tick() {
     // SAFETY: trap context, MIE masked.
     let s = unsafe { sched() };
-    s.next_tick += TICK_PERIOD;
+    let h = csr::hart();
+    s.next_tick[h] += TICK_PERIOD;
     let now = chip::timer_now();
-    if s.next_tick <= now {
-        s.next_tick = now + TICK_PERIOD; // we were late (QEMU pause / long critical section): do not burst
+    if s.next_tick[h] <= now {
+        s.next_tick[h] = now + TICK_PERIOD; // we were late (QEMU pause / long critical section): do not burst
     }
-    chip::timer_arm(s.next_tick);
+    chip::timer_arm(s.next_tick[h]);
+    chip::timer_ack();
+    if h != 0 {
+        // secondary hart: only preemption; time, timeouts, rng and console polling belong to hart 0's tick
+        check_kill(s);
+        if s.cur() >= NUM_HARTS {
+            s.preempts += 1;
+        }
+        schedule();
+        return;
+    }
     s.ticks += 1;
     sec::rng::mix();
     crate::vfs::poll_console();
@@ -408,11 +484,32 @@ pub fn tick() {
             s.ready |= 1 << i;
         }
     }
-    s.tasks[s.cur].ticks = s.tasks[s.cur].ticks.wrapping_add(1);
-    if s.cur != 0 {
+    smp::kick_idle(s.curs);
+    let c = s.cur();
+    s.tasks[c].ticks = s.tasks[c].ticks.wrapping_add(1);
+    if c >= NUM_HARTS {
         s.preempts += 1;
     }
+    check_kill(s);
     schedule();
+}
+
+/// Software interrupt from another hart (trap context, kernel lock held): a task became ready, or the current one must die.
+pub fn ipi() {
+    // SAFETY: trap context, kernel lock held.
+    let s = unsafe { sched() };
+    check_kill(s);
+    schedule();
+}
+
+/// The running task was killed by another hart while it was in user mode: it dies now.
+fn check_kill(s: &mut Sched) {
+    let c = s.cur();
+    if c >= NUM_HARTS {
+        if let Some(code) = s.tasks[c].kill_pending.take() {
+            exit_current(code);
+        }
+    }
 }
 
 /// Voluntary yield (kernel threads and syscalls).
@@ -426,7 +523,7 @@ pub fn exit_current(code: i32) -> ! {
     csr::irq_save();
     // SAFETY: MIE masked.
     let s = unsafe { sched() };
-    let me = s.cur;
+    let me = s.cur();
     let (mypid, myuid) = (s.tasks[me].pid, s.tasks[me].cred.uid);
     for fd in 0..NFD {
         crate::vfs::close_fd(&mut s.tasks[me].fds[fd]);
@@ -434,7 +531,7 @@ pub fn exit_current(code: i32) -> ! {
     s.tasks[me].exit_code = code;
     s.tasks[me].state = State::Zombie;
     // children: reparent to nobody; their zombies are freed now, live ones become detached
-    for i in 1..MAX_TASKS {
+    for i in NUM_HARTS..MAX_TASKS {
         if i != me && s.tasks[i].state != State::Free && s.tasks[i].parent == mypid && mypid != 0 {
             s.tasks[i].parent = 0;
             if s.tasks[i].state == State::Zombie {
@@ -503,7 +600,7 @@ impl WaitQueue {
                 if deadline.is_some_and(|d| s.ticks >= d) {
                     break Err(ETIMEDOUT);
                 }
-                let me = s.cur;
+                let me = s.cur();
                 *self.mask.get() |= 1 << me;
                 s.tasks[me].state = State::Blocked;
                 s.tasks[me].deadline = deadline.unwrap_or(0);
@@ -513,7 +610,7 @@ impl WaitQueue {
             // SAFETY: as above.
             unsafe {
                 let s = sched();
-                *self.mask.get() &= !(1 << s.cur);
+                *self.mask.get() &= !(1 << s.cur());
             }
         };
         csr::irq_restore(g);
@@ -532,6 +629,7 @@ impl WaitQueue {
                     s.tasks[i].deadline = 0;
                 }
             }
+            smp::kick_idle(s.curs);
         }
         csr::irq_restore(g);
     }
@@ -548,6 +646,7 @@ impl WaitQueue {
                     s.tasks[i].state = State::Ready;
                     s.ready |= 1 << i;
                     s.tasks[i].deadline = 0;
+                    smp::kick_idle(s.curs);
                 }
             }
         }
@@ -567,8 +666,8 @@ pub fn try_reap(pid: u32) -> Result<Option<i32>, Errno> {
     let g = csr::irq_save();
     // SAFETY: MIE masked.
     let s = unsafe { sched() };
-    let me = s.tasks[s.cur].pid;
-    let r = match (1..MAX_TASKS).find(|&i| s.tasks[i].state != State::Free && s.tasks[i].pid == pid && s.tasks[i].parent == me && me != 0) {
+    let me = s.tasks[s.cur()].pid;
+    let r = match (NUM_HARTS..MAX_TASKS).find(|&i| s.tasks[i].state != State::Free && s.tasks[i].pid == pid && s.tasks[i].parent == me && me != 0) {
         None => Err(ECHILD),
         Some(i) if s.tasks[i].state == State::Zombie => {
             let c = s.tasks[i].exit_code;
@@ -586,14 +685,22 @@ pub fn kill(pid: u32, code: i32) -> Result<(), Errno> {
     let g = csr::irq_save();
     // SAFETY: MIE masked.
     let s = unsafe { sched() };
-    let Some(i) = (1..MAX_TASKS).find(|&i| s.tasks[i].state != State::Free && s.tasks[i].state != State::Zombie && s.tasks[i].pid == pid) else {
+    let Some(i) = (NUM_HARTS..MAX_TASKS).find(|&i| s.tasks[i].state != State::Free && s.tasks[i].state != State::Zombie && s.tasks[i].pid == pid) else {
         csr::irq_restore(g);
         return Err(ESRCH);
     };
-    if i == s.cur {
+    if i == s.cur() {
         exit_current(code);
     }
-    // Killing another task: it is not running (single hart).  Release its fds and make it a zombie; its stack is freed at reap.
+    if s.tasks[i].state == State::Running {
+        // SMP: it runs on another hart right now (in user mode: this hart holds the kernel lock, so that one is not in the kernel).
+        // Ask it to die at its next kernel entry and interrupt it.
+        s.tasks[i].kill_pending = Some(code);
+        smp::kick_all_others();
+        csr::irq_restore(g);
+        return Ok(());
+    }
+    // Killing another task that is not running (Ready or Blocked).  Release its fds and make it a zombie; its stack is freed at reap.
     for fd in 0..NFD {
         crate::vfs::close_fd(&mut s.tasks[i].fds[fd]);
     }
@@ -612,7 +719,7 @@ pub fn kill(pid: u32, code: i32) -> Result<(), Errno> {
 pub fn live_tasks() -> usize {
     let g = csr::irq_save();
     // SAFETY: MIE masked.
-    let n = unsafe { sched().tasks.iter().filter(|t| t.state != State::Free).count() };
+    let n = unsafe { sched().tasks.iter().skip(NUM_HARTS).filter(|t| t.state != State::Free).count() + 1 };
     csr::irq_restore(g);
     n
 }
@@ -629,4 +736,13 @@ pub fn counters() -> (u32, u32) {
     let r = unsafe { (sched().preempts, sched().switches) };
     csr::irq_restore(g);
     r
+}
+
+/// Number of harts currently running a user task (the caller's own hart included when called from a syscall).
+pub fn user_harts() -> usize {
+    let g = csr::irq_save();
+    // SAFETY: kernel lock held.
+    let n = unsafe { sched().curs.iter().filter(|&&c| c >= NUM_HARTS).count() };
+    csr::irq_restore(g);
+    n
 }

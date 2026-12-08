@@ -108,7 +108,7 @@ impl Rng {
     }
 }
 
-const RAM_BASE: usize = 0x8002_8000; // kernel .data/.bss of the qemu-virt map (never granted to a task)
+const RAM_BASE: usize = 0x8005_8000; // storage: was 0x8002_8000 (KTEXT grew 192K) // kernel .data/.bss of the qemu-virt map (never granted to a task)
 const E_FAULT: isize = 14;
 const E_NOMEM: isize = 12;
 const E_PERM: isize = 1;
@@ -171,8 +171,172 @@ extern "C" fn entry_c(prog: usize, arg: usize) -> ! {
             // write into a pipe nobody reads, then exit: EPIPE path
             exit(0)
         }
+        24 => fp_task(arg as u32),
+        25 => place_task(),
+        26 => concur_task(),
+        // ---- storage (BEGIN) ----
+        27 => stor_child(), // storage: renumbered 24/25 -> 27/28 (24..26 belong to the P4 FPU/PSRAM/SMP programs)
+        28 => stor_root(),
+        // ---- storage (END) ----
         _ => exit(99),
     }
+}
+
+// ============ F extension / PSRAM / SMP test programs (24..26) ============
+// The utest image is built for riscv32imc (it must run on every chip), so FP instructions only appear inside inline asm that
+// switches the assembler on with `.option arch, +f`.  The FP registers hold the test state across compiler-generated code: this is
+// sound because an imc compilation never touches f0..f31.  Programs 24 (FP) is skipped by the driver unless the kernel reports F.
+
+/// f0..f30 = float(seed + n), f31 = 1.0, fcsr = (frm << 5) | flags.  Returns nothing.
+#[inline(never)]
+fn fp_init(seed: u32, fcsr: u32) {
+    unsafe {
+        asm!(
+            ".option push", ".option arch, +f",
+            "fscsr zero, {fc}",
+            "li t0, 0x3f800000",
+            "fmv.w.x f31, t0",
+            ".irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30",
+            "addi t0, {seed}, \\n",
+            "fcvt.s.w f\\n, t0",
+            ".endr",
+            ".option pop",
+            seed = in(reg) seed, fc = in(reg) fcsr, out("t0") _, options(nostack)
+        );
+    }
+}
+/// `iters` times: f0..f30 += 1.0 (f31), then snapshot f0 and f30 bits (read-only afterwards).
+#[inline(never)]
+fn fp_chunk(iters: u32) -> (u32, u32) {
+    let (a, b): (u32, u32);
+    unsafe {
+        asm!(
+            ".option push", ".option arch, +f",
+            "1:",
+            ".irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30",
+            "fadd.s f\\n, f\\n, f31",
+            ".endr",
+            "addi {c}, {c}, -1",
+            "bnez {c}, 1b",
+            "fmv.x.w {a}, f0",
+            "fmv.x.w {b}, f30",
+            ".option pop",
+            c = inout(reg) iters => _, a = out(reg) a, b = out(reg) b, options(nostack)
+        );
+    }
+    (a, b)
+}
+/// Read-only look at f0 and f30 (does not dirty the FPU state).
+#[inline(never)]
+fn fp_peek() -> (u32, u32) {
+    let (a, b): (u32, u32);
+    unsafe {
+        asm!(".option push", ".option arch, +f", "fmv.x.w {a}, f0", "fmv.x.w {b}, f30", ".option pop", a = out(reg) a, b = out(reg) b, options(nostack));
+    }
+    (a, b)
+}
+/// Final check: every fN == seed + n + total (exact integers in f32), fcsr unchanged, rounding mode honoured.  Returns an error bitmask.
+#[inline(never)]
+fn fp_final(seed_plus_total: u32, fcsr_expect: u32, frm_expect_cvt: u32) -> u32 {
+    let mut errs: u32 = 0;
+    unsafe {
+        asm!(
+            ".option push", ".option arch, +f",
+            "frcsr t3",
+            "beq t3, {fc}, 3f",
+            "lui t2, 0x80000",
+            "or {e}, {e}, t2",
+            "3:",
+            "fmv.x.w t3, f31",
+            "li t2, 0x3f800000",
+            "beq t3, t2, 4f",
+            "lui t2, 0x40000",
+            "or {e}, {e}, t2",
+            "4:",
+            ".irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30",
+            "fcvt.w.s t0, f\\n, rtz",
+            "addi t1, {sp}, \\n",
+            "beq t0, t1, 2f",
+            "li t2, 1",
+            "slli t2, t2, \\n",
+            "or {e}, {e}, t2",
+            "2:",
+            ".endr",
+            // rounding: 1.5 with the dynamic mode (frm = seed % 5): RNE 2, RTZ 1, RDN 1, RUP 2, RMM 2
+            "li t0, 0x3fc00000",
+            "fmv.w.x f31, t0",
+            "fcvt.w.s t0, f31",
+            "beq t0, {rc}, 5f",
+            "lui t2, 0x20000",
+            "or {e}, {e}, t2",
+            "5:",
+            ".option pop",
+            e = inout(reg) errs, sp = in(reg) seed_plus_total, fc = in(reg) fcsr_expect, rc = in(reg) frm_expect_cvt,
+            out("t0") _, out("t1") _, out("t2") _, out("t3") _, options(nostack)
+        );
+    }
+    errs
+}
+fn fp_task(idx: u32) -> ! {
+    const CHUNK: u32 = 40_000;
+    const CHUNKS: u32 = 20;
+    let seed = idx * 7 + 3;
+    let frm = idx % 5; // 0 RNE, 1 RTZ, 2 RDN, 3 RUP, 4 RMM
+    let flags = (idx * 5 + 1) & 0x1f;
+    let fcsr = (frm << 5) | flags;
+    fp_init(seed, fcsr);
+    let mut bad = 0u32;
+    for _ in 0..CHUNKS {
+        let snap = fp_chunk(CHUNK);
+        sys(SYS_YIELD, 0, 0, 0); // another FP task runs and overwrites the FPU: our state was saved (dirty)
+        if fp_peek() != snap {
+            bad |= 1 << 29;
+        }
+        sys(SYS_YIELD, 0, 0, 0); // switched out with only a read since the restore: no save needed (clean)
+    }
+    let cvt = [2, 1, 1, 2, 2][frm as usize];
+    let e = fp_final(seed + CHUNK * CHUNKS, fcsr, cvt);
+    exit(((e | bad) & 0x7fff_ffff) as i32)
+}
+
+fn place_task() -> ! {
+    // memory of the task block (stack + arena) must be fully usable wherever the kernel put it
+    let p = sys(SYS_ALLOC, 3000, 0, 0) as usize;
+    if err(p as isize) {
+        exit(101);
+    }
+    let w = p as *mut u32;
+    for i in 0..750usize {
+        unsafe { core::ptr::write_volatile(w.add(i), (i as u32).wrapping_mul(0x9e37_79b9)) };
+    }
+    let mut stack = [0u32; 64];
+    for (i, v) in stack.iter_mut().enumerate() {
+        unsafe { core::ptr::write_volatile(v, i as u32 ^ 0xa5a5) };
+    }
+    for i in 0..750usize {
+        if unsafe { core::ptr::read_volatile(w.add(i)) } != (i as u32).wrapping_mul(0x9e37_79b9) {
+            exit(102);
+        }
+    }
+    for (i, v) in stack.iter().enumerate() {
+        if unsafe { core::ptr::read_volatile(v) } != i as u32 ^ 0xa5a5 {
+            exit(103);
+        }
+    }
+    exit(info(INFO_STACK_REGION) as i32) // 0 = SRAM, 1 = PSRAM
+}
+
+fn concur_task() -> ! {
+    // two of these run at once: each asks the kernel how many harts are executing user tasks right now; 2 = true concurrency
+    let t0 = now();
+    let mut samples = 0u32;
+    while now() - t0 < 1500 {
+        samples += 1;
+        if info(INFO_USER_HARTS) >= 2 {
+            exit(0);
+        }
+    }
+    exit(1 + (samples & 0xff) as i32)
 }
 
 #[panic_handler]
@@ -362,6 +526,196 @@ fn cred_child() -> ! {
     let ok = root_ok && uid == 1000 && again == -E_PERM && audit == -E_ACCES && secret == -E_ACCES && rnd >= 0 && kill_init == -E_PERM && unlink == -E_PERM;
     exit(if ok { 0 } else { 1 })
 }
+
+
+// ---- storage (BEGIN): U-mode tests of /flash, /sd and /dev/blkN (see docs/RV32-STORAGE.md) ----
+const E_NOENT: isize = 2;
+fn unlink(p: &str) -> isize {
+    sys(SYS_UNLINK, p.as_ptr() as usize, p.len(), 0)
+}
+fn rename4(a: &str, b: &str) -> isize {
+    let r: isize;
+    unsafe {
+        asm!("ecall", in("a7") SYS_RENAME, inlateout("a0") a.as_ptr() as usize => r, in("a1") a.len(), in("a2") b.as_ptr() as usize, in("a3") b.len());
+    }
+    r
+}
+fn ctl(fd: isize, cmd: usize, arg: usize) -> isize {
+    sys(SYS_STORCTL, fd as usize, cmd, arg)
+}
+fn rd(fd: isize, b: &mut [u8]) -> isize {
+    sys(SYS_READ, fd as usize, b.as_mut_ptr() as usize, b.len())
+}
+fn wr(fd: isize, b: &[u8]) -> isize {
+    sys(SYS_WRITE, fd as usize, b.as_ptr() as usize, b.len())
+}
+fn pattern(b: &mut [u8], seed: u8) {
+    for (i, x) in b.iter_mut().enumerate() {
+        *x = (i as u8).wrapping_mul(7).wrapping_add(seed);
+    }
+}
+
+/// Root half of the storage tests: prints its own `TEST` lines, exits with the number of failures.
+fn stor_root() -> ! {
+    let mut c = Counts { pass: 0, fail: 0 };
+    let devs = info(INFO_STOR_DEVS); // first use: board bring-up (runs on a temporary big stack, not part of the steady-state numbers)
+    let mut a = [0u8; 600];
+    let mut b = [0u8; 100];
+    pattern(&mut a, 3);
+    let same = |f: isize, total: usize| -> bool {
+        // read `total` bytes from the current position in 100-byte pieces and compare with the pattern
+        let mut b = [0u8; 100];
+        let mut exp = [0u8; 600];
+        pattern(&mut exp, 3);
+        let mut off = 0;
+        while off < total {
+            let n = (total - off).min(100);
+            if rd(f, &mut b[..n]) != n as isize || b[..n] != exp[off..off + n] {
+                return false;
+            }
+            off += n;
+        }
+        true
+    };
+    let f = open("/flash/hello", O_CREAT | O_RDWR);
+    let w = wr(f, &a);
+    let sk = ctl(f, STOR_SEEK, 0);
+    let ok1 = same(f, 600);
+    let fs = ctl(f, STOR_FSYNC, 0);
+    sys(SYS_CLOSE, f as usize, 0, 0);
+    let f2 = open("/flash/hello", O_RDONLY);
+    let ok2 = same(f2, 600);
+    sys(SYS_CLOSE, f2 as usize, 0, 0);
+    verdict(&mut c, "stor-flash-roundtrip", f >= 0 && w == 600 && sk == 0 && ok1 && fs == 0 && ok2, &|| {
+        puts("(600 bytes written through the 512-byte buffer, read back via seek and after reopen)");
+        if !(f >= 0 && w == 600 && sk == 0 && ok1 && fs == 0 && ok2) {
+            puts(" dbg f="); pi(f); puts(" w="); pi(w); puts(" sk="); pi(sk); puts(" ok1="); pu(ok1 as u32); puts(" fs="); pi(fs); puts(" ok2="); pu(ok2 as u32);
+        }
+    });
+    let rn = rename4("/flash/hello", "/flash/hello2");
+    let gone = open("/flash/hello", O_RDONLY);
+    let f3 = open("/flash/hello2", O_RDONLY);
+    let ok3 = same(f3, 600);
+    sys(SYS_CLOSE, f3 as usize, 0, 0);
+    let ul = unlink("/flash/hello2");
+    let gone2 = open("/flash/hello2", O_RDONLY);
+    verdict(&mut c, "stor-flash-rename-unlink", rn == 0 && gone == -E_NOENT && ok3 && ul == 0 && gone2 == -E_NOENT, &|| {});
+    let g = open("/sd/rootfile", O_CREAT | O_RDWR);
+    let w = wr(g, &a);
+    sys(SYS_CLOSE, g as usize, 0, 0);
+    let g = open("/sd/rootfile", O_RDONLY);
+    let ok = same(g, 600);
+    sys(SYS_CLOSE, g as usize, 0, 0);
+    verdict(&mut c, "stor-sd-roundtrip", w == 600 && ok, &|| {
+        puts("(file on the mock SD card behind the NOR adapter)");
+    });
+    let mut pubf = [0x11u8; 16];
+    pubf[15] = 0x22;
+    let p = open("/flash/pub", O_CREAT | O_RDWR);
+    wr(p, &pubf);
+    sys(SYS_CLOSE, p as usize, 0, 0);
+    let d = open("/dev/blk0", O_RDONLY);
+    let ss = ctl(d, STOR_SECTOR_SIZE, 0);
+    let ns = ctl(d, STOR_SECTORS, 0);
+    let k = rd(d, &mut b[..4]);
+    let wp = ctl(d, STOR_WP, 0);
+    let wmax = ctl(d, STOR_WEAR_MAX, 0);
+    sys(SYS_CLOSE, d as usize, 0, 0);
+    let o = open("/dev/blk1", O_RDWR); // ota_0 is registered read-only
+    let busy = open("/dev/blk0", O_RDWR); // mounted by /flash: not writable raw
+    verdict(&mut c, "stor-raw-root", d >= 0 && ss == 4096 && ns == 64 && k == 4 && wp == 0 && wmax >= 0 && o == -30 && busy == -16, &|| {
+        puts("(root reads /dev/blk0: 4096-byte sectors x 64, wear counters; ota slot read-only; mounted device not writable raw)");
+        puts(" dbg d="); pi(d); puts(" ss="); pi(ss); puts(" ns="); pi(ns); puts(" k="); pi(k); puts(" wp="); pi(wp); puts(" wmax="); pi(wmax); puts(" o="); pi(o); puts(" busy="); pi(busy);
+    });
+    let st = run(27, 0);
+    verdict(&mut c, "stor-nonroot-denied", st == 0, &|| {
+        puts("(uid 1000: no create on /flash, no raw devices, no foreign unlink/rename/write, /sd quota 4 files)");
+    });
+    let f = open("/flash/pub", O_RDONLY);
+    let mut r = [0u8; 16];
+    let k = rd(f, &mut r);
+    sys(SYS_CLOSE, f as usize, 0, 0);
+    verdict(&mut c, "stor-survives-denials", k == 16 && r == pubf && info(INFO_STOR_FLASH_FILES) == 1 && info(INFO_STOR_SD_FILES) == 5, &|| {
+        puts("(root's file intact after the denied attempts; flash files ");
+        pu(info(INFO_STOR_FLASH_FILES) as u32);
+        puts(", sd files ");
+        pu(info(INFO_STOR_SD_FILES) as u32);
+        puts(")");
+    });
+    // wear + GC on the real syscall path: 700 x 512 B rewrites (350 KiB through a 256 KiB device)
+    let e0 = info(INFO_STOR_FLASH_ERASES);
+    let h = open("/flash/hot", O_CREAT | O_RDWR);
+    let mut bad = h < 0;
+    for i in 0..700usize {
+        a[0] = i as u8;
+        a[511] = (i >> 8) as u8;
+        bad |= ctl(h, STOR_SEEK, 0) != 0 || wr(h, &a[..512]) != 512 || ctl(h, STOR_FSYNC, 0) != 0;
+    }
+    ctl(h, STOR_SEEK, 0);
+    let rb = rd(h, &mut b[..4]);
+    sys(SYS_CLOSE, h as usize, 0, 0);
+    let e1 = info(INFO_STOR_FLASH_ERASES);
+    verdict(&mut c, "stor-flash-gc-wear", !bad && rb == 4 && b[0] == (699 & 255) as u8 && e1 > e0 + 2 && unlink("/flash/hot") == 0, &|| {
+        puts("(700 x 512 B overwrites with fsync: sector erases ");
+        pu(e0 as u32);
+        puts(" -> ");
+        pu(e1 as u32);
+        puts(", GC ran inside the syscall)");
+    });
+    let sm = info(INFO_STOR_STACK_MAX);
+    verdict(&mut c, "stor-kernel-stack", devs == 4 && sm > 0 && sm < 2600, &|| {
+        puts("(deepest kernel stack use of any storage syscall: ");
+        pu(sm as u32);
+        puts(" of 3072 bytes; open/read/write/unlink/rename/ctl:");
+        for k in 0..6 {
+            puts(" ");
+            pu(info(INFO_STOR_STACK_OP + k) as u32);
+        }
+        puts(")");
+    });
+    exit(c.fail as i32)
+}
+
+/// uid 1000: everything storage must refuse, and the few things it must allow.
+fn stor_child() -> ! {
+    if sys(SYS_SETUID, 1000, 0, 0) != 0 {
+        exit(70);
+    }
+    let mut r = [0u8; 16];
+    let mut bad = 0u32;
+    let mut chk = |name: &str, ok: bool| {
+        if !ok {
+            bad += 1;
+            puts("stor-child FAIL ");
+            puts(name);
+            puts("\n");
+        }
+    };
+    chk("create-on-flash", open("/flash/mine", O_CREAT | O_RDWR) == -E_ACCES);
+    chk("raw-read", open("/dev/blk0", O_RDONLY) == -E_ACCES);
+    chk("raw-write", open("/dev/blk0", O_RDWR) == -E_ACCES);
+    chk("raw-ota", open("/dev/blk1", O_RDONLY) == -E_ACCES);
+    let f = open("/flash/pub", O_RDONLY);
+    chk("read-public", f >= 0 && rd(f, &mut r) == 16 && r[0] == 0x11);
+    sys(SYS_CLOSE, f as usize, 0, 0);
+    chk("write-public", open("/flash/pub", O_WRONLY) == -E_ACCES);
+    chk("unlink-foreign-flash", unlink("/flash/pub") == -E_PERM);
+    chk("rename-foreign-flash", rename4("/flash/pub", "/flash/zzz") == -E_PERM);
+    chk("unlink-foreign-sd", unlink("/sd/rootfile") == -E_PERM);
+    chk("write-foreign-sd", open("/sd/rootfile", O_RDWR) == -E_ACCES);
+    let names = ["/sd/u0", "/sd/u1", "/sd/u2", "/sd/u3"];
+    for nm in names {
+        let f = open(nm, O_CREAT | O_RDWR);
+        chk("sd-create", f >= 0 && wr(f, b"mine") == 4);
+        sys(SYS_CLOSE, f as usize, 0, 0);
+    }
+    chk("sd-quota", open("/sd/u4", O_CREAT | O_RDWR) == -E_NOSPC);
+    chk("sd-own-unlink", unlink("/sd/u0") == 0 && open("/sd/u4", O_CREAT | O_RDWR) >= 0);
+    chk("sd-own-rename", rename4("/sd/u1", "/sd/u1b") == 0);
+    chk("missing", open("/flash/none", O_RDONLY) == -E_NOENT);
+    exit(bad as i32)
+}
+// ---- storage (END) ----
 
 fn region_task() -> ! {
     let mut n = 0;
@@ -623,6 +977,11 @@ fn init() -> ! {
     let st = run(9, 0xdead_beef);
     verdict(&mut c, "syscall-fuzz-600-b", st == 0, &|| {});
     let abuf = sys(SYS_ALLOC, 3072, 0, 0) as usize;
+    // ---- storage (BEGIN) ----
+    let st = run(28, 0); // root half (own task: init's 2 KiB user stack is already tight); prints its own TEST lines, status = failures
+    c.fail += if st > 0 && st < 100 { st as u32 } else { (st != 0) as u32 };
+    c.pass += if st == 0 { 6 } else { 0 };
+    // ---- storage (END) ----
     let au = open("/dev/audit", O_RDONLY);
     let k = sys(SYS_READ, au as usize, abuf, 3072);
     sys(SYS_CLOSE, au as usize, 0, 0);
@@ -733,6 +1092,77 @@ fn init() -> ! {
         pu(dt as u32);
         puts(" ms for 50)");
     });
+    // ---- F extension: several tasks doing float math concurrently, with yields in between (kernel built with F only) ----
+    if info(INFO_FPU) != 0 {
+        let (en0, sv0, cl0, al0, sw0) = (info(INFO_FP_ENABLES), info(INFO_FP_SAVES), info(INFO_FP_CLEAN), info(INFO_FP_ALLOCS), info(INFO_SWITCHES));
+        let mut p = [0isize; 4];
+        for (i, q) in p.iter_mut().enumerate() {
+            *q = spawn(24, i, 0);
+        }
+        let mut st = [0isize; 4];
+        for i in 0..4 {
+            st[i] = wait(p[i]);
+        }
+        let ok = st.iter().all(|&x| x == 0);
+        let (en, sv, cl, al, sw) = (info(INFO_FP_ENABLES) - en0, info(INFO_FP_SAVES) - sv0, info(INFO_FP_CLEAN) - cl0, info(INFO_FP_ALLOCS) - al0, info(INFO_SWITCHES) - sw0);
+        verdict(&mut c, "fp-concurrent", ok, &|| {
+            puts("(4 tasks x 20 chunks of 31 float adds, f0-f31/fcsr/rounding checked, exit statuses ");
+            for x in st {
+                pi(x);
+                puts(" ");
+            }
+            puts(")");
+        });
+        verdict(&mut c, "fp-lazy-dirty-tracking", al == 4 && en >= 80 && sv >= 70 && cl >= 70 && sv < sw, &|| {
+            puts("(FP enables ");
+            pu(en as u32);
+            puts(", saved dirty ");
+            pu(sv as u32);
+            puts(", clean no-save ");
+            pu(cl as u32);
+            puts(", save areas ");
+            pu(al as u32);
+            puts(", context switches ");
+            pu(sw as u32);
+            puts(")");
+        });
+        // integer-only tasks never get a save area or an FP trap
+        let (en1, al1) = (info(INFO_FP_ENABLES), info(INFO_FP_ALLOCS));
+        let st = run(1, 0);
+        let st2 = run(20, 0); // illegal instruction (csrr mstatus): must still kill the task, not be taken for an FP instruction
+        verdict(&mut c, "fp-int-tasks-untouched", st == 0 && killed_by(st2) == 2 && info(INFO_FP_ENABLES) == en1 && info(INFO_FP_ALLOCS) == al1, &|| {
+            puts("(no FP trap, no save area for tasks that never use F; real illegal instructions still kill)");
+        });
+    }
+    // ---- where task memory lives (SRAM vs PSRAM policy) ----
+    {
+        let ps = info(INFO_PSRAM_KIB);
+        let small = spawn(25, 0, 4096);
+        let big = spawn(25, 0, 12 * 1024);
+        let (s1, s2) = (wait(small), wait(big));
+        let want_big = if ps > 0 { 1 } else { 0 };
+        verdict(&mut c, "psram-task-placement", s1 == 0 && s2 == want_big, &|| {
+            puts("(PSRAM ");
+            pu(ps as u32);
+            puts(" KiB: 4 KiB-arena task block in region ");
+            pi(s1);
+            puts(", 12 KiB-arena task block in region ");
+            pi(s2);
+            puts(", both tasks verified stack+arena memory)");
+        });
+    }
+    // ---- SMP: two user tasks executing at the same instant, on a kernel with two harts ----
+    if info(INFO_HARTS) > 1 {
+        let (a, b) = (spawn(26, 0, 0), spawn(26, 0, 0));
+        let (sa, sb) = (wait(a), wait(b));
+        verdict(&mut c, "smp-user-concurrent", sa == 0 && sb == 0, &|| {
+            puts("(two U-mode tasks each saw 2 harts running user tasks at once; statuses ");
+            pi(sa);
+            puts(" ");
+            pi(sb);
+            puts(")");
+        });
+    }
     // ---- context switch cost between two user tasks ----
     let (x, y) = (spawn(18, 0, 0), spawn(19, 0, 0));
     wait(x);

@@ -89,6 +89,13 @@ pub fn dispatch(f: &mut TrapFrame) {
         SYS_INFO => sys_info(t, a0),
         SYS_UNLINK => uaccess::path(t, a0, a1).and_then(|(p, n)| vfs::unlink(t, &p[..n])).map(|_| 0),
         SYS_KILL => sys_kill(t, a0 as u32),
+        // ---- storage (BEGIN) ----
+        SYS_RENAME => uaccess::path(t, a0, a1).and_then(|(p, n)| uaccess::path(t, a2, a3).and_then(|(q, m)| crate::storage::rename(t, &p[..n], &q[..m]))),
+        SYS_STORCTL => match t.fds.get(a0) {
+            Some(crate::task::Fd::Stor(slot)) => crate::storage::ctl(t, *slot as usize, a1, a2),
+            _ => Err(EBADF),
+        },
+        // ---- storage (END) ----
         _ => Err(ENOSYS),
     };
     ret(f, r);
@@ -118,7 +125,16 @@ fn sys_alloc(t: &mut Task, size: usize) -> Result<usize, Errno> {
         }
     }
     pmp::load(&m.pmp);
+    // SAFETY: syscall path, kernel lock held.  The image changed in place: other harts must not trust their cached copy of it.
+    unsafe { sched::sched().invalidate_loaded() };
+    sched_loaded_set(&m.pmp);
     Ok(old)
+}
+
+/// This hart's PMP now holds `img`: remember it so the next switch back to this task does not reload.
+fn sched_loaded_set(img: &crate::pmp::PmpImage) {
+    // SAFETY: kernel lock held.
+    unsafe { sched::sched().set_loaded(img) };
 }
 
 fn sys_region(t: &mut Task, len: usize, prot: usize) -> Result<usize, Errno> {
@@ -149,6 +165,9 @@ fn sys_region(t: &mut Task, len: usize, prot: usize) -> Result<usize, Errno> {
         Ok(img) => {
             m.pmp = img;
             pmp::load(&m.pmp);
+            // SAFETY: as in sys_alloc.
+            unsafe { sched::sched().invalidate_loaded() };
+            sched_loaded_set(&m.pmp);
             Ok(p)
         }
         Err(e) => {
@@ -223,7 +242,20 @@ fn sys_info(t: &mut Task, what: usize) -> Result<usize, Errno> {
         INFO_INSTRET => crate::chip::instret() as usize,
         INFO_UCOUNT => sched::uid_tasks(t.cred.uid),
         10 => t.mem.stack_lo,
+        INFO_FPU => crate::chip::HAS_FPU as usize,
+        INFO_HARTS => crate::chip::NUM_HARTS,
+        INFO_STACK_REGION => crate::heap::HEAP.region_of(t.mem.stack_lo).map_or(2, |r| r), // 0 = SRAM, 1 = PSRAM
+        INFO_HART => crate::csr::hart(),
+        INFO_FP_ENABLES => crate::fpu::stats().enables as usize,
+        INFO_FP_SAVES => crate::fpu::stats().saves as usize,
+        INFO_FP_CLEAN => crate::fpu::stats().clean_skips as usize,
+        INFO_FP_ALLOCS => crate::fpu::stats().allocs as usize,
+        INFO_PSRAM_KIB => crate::heap::HEAP.psram_stats().map_or(0, |p| p.2 / 1024),
+        INFO_USER_HARTS => sched::user_harts(),
         100 => crate::ktest::done() as usize, // harness: kernel self-tests finished
+        // ---- storage (BEGIN) ----
+        INFO_STOR_FLASH_FILES..=INFO_STOR_LAST => return crate::storage::info(what),
+        // ---- storage (END) ----
         _ => return Err(EINVAL),
     })
 }

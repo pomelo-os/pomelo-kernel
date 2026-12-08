@@ -5,7 +5,7 @@
 # Variants: "o2" = crate release profile as in the kernel (opt-level 2, overflow-checks ON); "os" = opt-level=s, checks off.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-CR=${*:-bt-hci cred-core emmc-proto fuse-proto i2c-core ir-decode netlimit nmea sd-proto touch-proto wifi-fullmac ntfs-ro squashfs-ro pomelofs tpm2}
+CR=${*:-bt-hci cred-core emmc-proto fuse-proto h264-dec i2c-core ir-decode jpeg-dec netlimit nmea sd-proto touch-proto wifi-fullmac ntfs-ro squashfs-ro pomelofs tpm2}
 printf '%-14s %9s %7s %7s | %9s %7s %7s\n' crate o2:text o2:data o2:bss os:text os:data os:bss
 for c in $CR; do
   row=""

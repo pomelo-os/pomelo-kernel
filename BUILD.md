@@ -13,8 +13,10 @@ pomelo-src/
   frozen/                a53-atomics (static aarch64 glibc test program, built from pomelo/tools/arm64-a53/a53-atomics.c), SHA256SUMS
   pomelo/ pomelofs/ lvm2/ tpm2/ partparse/ ntfs-ro/ hfsplus-ro/ btrfs-ro/ squashfs-ro/ iso9660-ro/    same ../ layout as <LIVE_ROOT>
   fuse-proto/ nmea/ ir-decode/ bt-hci/ i2c-core/ touch-proto/ wifi-fullmac/ sd-proto/ emmc-proto/ cred-core/ netlimit/    no_std protocol crates of the arm64 drivers (path dependencies of pomelo/arm64/Cargo.toml); each has host tests: `cd <crate> && cargo test --offline`
+  jpeg-dec/ h264-dec/    no_std JPEG / H.264 decoders (docs/MEDIA.md): `cd <crate> && cargo test --release --offline` (14 / 15 tests); in tools/cross-check.sh; tools/rv32-bench = rv32 instruction-count harness for both
   esp32/ nor-flash/ rv32 (pomelo/rv32)   RISC-V (ESP32-C3/C5/C6/P4) work, all verified on QEMU `virt` or host mocks only, never on silicon:
       pomelo/rv32 = no-MMU RV32 kernel (PMP isolation); `./build-rv32.sh`, `./run-rv32-tests.sh` (needs qemu-system-riscv32 and the riscv32imc/imac/imafc Rust targets; see BUILD-rv32.md, docs/RV32.md)
+      pomelo/rv32/stor = crate pomelo-stor (block layer, NOR/OTA glue, SD/eMMC adapters, mocks, PFS; own workspace, built by the kernel for riscv32imc/imac/imafc): host tests `pomelo/rv32/stor/test.sh` (31 tests), QEMU tests via run-rv32-tests.sh (docs/RV32-STORAGE.md)
       esp32/ = chip register maps, drivers, ESP image/partition tools (`cd esp32 && cargo test --offline`; see esp32/docs/ESP-UNVERIFIED.md before touching hardware)
       nor-flash/ = SPI-NOR driver, power-fail-safe log/FS, OTA slots (`cd nor-flash && cargo test --offline`; see nor-flash/docs)
       tools/cross-check.sh = builds every standalone crate for riscv32imc/imac/imafc, aarch64 and x86_64 (docs/RV32-PORTABILITY.md); rv32/ = host-side 32-bit test harness (rv32/run.sh)

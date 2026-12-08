@@ -79,14 +79,23 @@ pub fn dump(f: &TrapFrame) {
     println!();
 }
 
-/// Called by trap_entry (boot.S) with interrupts masked.  Returns into trap_exit.
+/// Called by trap_entry (boot.S) with interrupts masked.  Returns into trap_exit.  With several harts the whole handler runs under the
+/// big kernel lock (smp.rs); a task that gets switched away inside it keeps its lock depth and resumes still holding it.
 #[unsafe(no_mangle)]
 extern "C" fn trap_handler(f: &mut TrapFrame) {
+    crate::smp::klock_enter();
+    trap_inner(f);
+    crate::smp::klock_leave();
+}
+
+fn trap_inner(f: &mut TrapFrame) {
     let irq = f.mcause >> 31 != 0;
     let code = f.mcause & 0x7fff_ffff;
     if irq {
         if crate::chip::is_tick(code) {
             crate::sched::tick();
+        } else if crate::chip::NUM_HARTS > 1 && crate::chip::is_ipi(code) {
+            crate::smp::on_ipi();
         } else {
             panic_frame("unexpected interrupt", f);
         }
@@ -98,6 +107,11 @@ extern "C" fn trap_handler(f: &mut TrapFrame) {
         return;
     }
     if crate::pmp::probe_trap(f) {
+        return;
+    }
+    // F extension: first FP instruction of a time slice (FS is Off in the frame): enable the FPU for the task and retry the instruction
+    // SAFETY: trap context, kernel lock held / MIE masked.
+    if code == 2 && f.from_user() && crate::fpu::handle_illegal(f, unsafe { crate::sched::cur() }) {
         return;
     }
     if f.from_user() {

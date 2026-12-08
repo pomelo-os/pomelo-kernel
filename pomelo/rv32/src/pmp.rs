@@ -88,13 +88,27 @@ fn has_mseccfg() -> bool {
 /// Store a word to `addr` from M-mode; false if the hardware refused (used to prove the locked entries work).
 pub fn probe_store(addr: usize) -> bool {
     arm();
-    // SAFETY: deliberate probe of a protected address; a refused store traps and is skipped, an allowed store is `val` written
-    // back to the same location by the caller's choice of address (the callers only pass addresses holding a known word).
+    let mut tmp: u32 = 0;
+    // SAFETY: deliberate probe of a protected address; a refused access traps and the handler skips the (4-byte, .option norvc)
+    // instruction.  The store writes back the word just loaded, so an allowed access leaves the location unchanged; if the load
+    // was refused, PMP never grants a store without a load, so the store is refused too.
     unsafe {
-        let v = core::ptr::read_volatile(addr as *const u32);
-        asm!(".option push", ".option norvc", "sw {1}, 0({0})", ".option pop", in(reg) addr, in(reg) v, options(nostack));
+        asm!(".option push", ".option norvc", "lw {1}, 0({0})", "sw {1}, 0({0})", ".option pop", in(reg) addr, inout(reg) tmp, options(nostack));
     }
+    let _ = tmp;
     !disarm()
+}
+
+/// Write `pat` to the word at `addr` and read it back, from M-mode, surviving access faults.  True only if both worked and the value
+/// came back.  Used to find out whether an optional memory window (PSRAM) is really there.  Needs the probe armed state of this module.
+pub fn probe_word(addr: usize, pat: u32) -> bool {
+    let mut back: u32 = !pat;
+    arm();
+    // SAFETY: deliberate probe: an unmapped/refused access traps and the handler skips the (4-byte, .option norvc) instruction.
+    unsafe {
+        asm!(".option push", ".option norvc", "sw {1}, 0({0})", "lw {2}, 0({0})", ".option pop", in(reg) addr, in(reg) pat, inout(reg) back, options(nostack));
+    }
+    !disarm() && back == pat
 }
 
 macro_rules! wr_addr {
@@ -213,6 +227,30 @@ pub fn build(regs: &[Region]) -> Result<PmpImage, Errno> {
     }
     img.used = idx - FIRST_TASK;
     Ok(img)
+}
+
+/// `mseccfg` (0 if the CSR does not exist).
+pub fn mseccfg_read() -> u32 {
+    if !INFO.0.get().smepmp {
+        return 0;
+    }
+    csr_read!("0x747") as u32
+}
+
+/// A secondary hart: PMP is per hart, so it programs its own copy of the locked entries (same text rule, its own stack guard at
+/// `guard`), enables MML like hart 0 did, and starts with the kernel-only image.  Uses the `Info` hart 0 detected.
+pub fn init_secondary(guard: usize) {
+    let info = INFO.0.get();
+    let mut k = info.kernel;
+    k.addr[0] = ((guard | (32 / 2 - 1)) >> 2) as u32;
+    wr_addr!(0, k.addr[0]);
+    wr_addr!(1, k.addr[1]);
+    wr_addr!(2, k.addr[2]);
+    csr_write!("pmpcfg0", k.cfg[0] as usize);
+    if info.smepmp {
+        csr_write!("0x747", 1usize);
+    }
+    load(&k);
 }
 
 /// Boot: detect, program the locked entries, enable Smepmp MML if present.

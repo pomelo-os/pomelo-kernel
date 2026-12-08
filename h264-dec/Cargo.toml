@@ -1,0 +1,11 @@
+[package]
+name = "h264-dec"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "H.264/AVC Baseline (CAVLC, I/P slices) software decoder: integer-only, no_std, no alloc (caller-provided workspace), no unsafe, strict limits. CABAC/B-frames/interlace/FMO/ASO are rejected"
+
+[dependencies]
+
+[profile.release]
+overflow-checks = true
