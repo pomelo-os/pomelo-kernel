@@ -422,6 +422,11 @@ fn execute(regs: &Regs, dstrd: u32, queue: &mut Queue, cid: u16, cmd: &Command, 
         // only now and then.
         polls = polls.wrapping_add(1);
         if polls % 2048 == 0 {
+            // This wait is bounded by `timeout_ms` (30 s for a flush), which can exceed the big-lock watchdog (2^36 cycles,
+            // 26 s at 2.6 GHz): `Deadline::after_ms` counted only the start of the wait, so a flush that took 27..30 s on a
+            // stalled host panicked the CPU waiting for the lock instead of reaching the time-out below.  Tell the watchdog
+            // that the owner is still inside a bounded device wait (see `bkl::lock`; it extends at most 16 times).
+            crate::sync::bkl::PROGRESS.fetch_add(1, Ordering::Relaxed);
             let csts = regs.read32(REG_CSTS);
             if csts == u32::MAX {
                 return Err(Fatal::Gone);
