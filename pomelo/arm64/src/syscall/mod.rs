@@ -19,7 +19,6 @@ pub type SysResult = Result<u64, Errno>;
 
 pub static LOG_UNIMPLEMENTED: AtomicBool = AtomicBool::new(false);
 static LOGGED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
-pub static SYSCALLS: AtomicU64 = AtomicU64::new(0);
 
 fn log_unimplemented(nr: u64) {
     if !LOG_UNIMPLEMENTED.load(Ordering::Relaxed) || nr >= 511 {
@@ -40,7 +39,7 @@ pub fn dispatch(frame: &mut TrapFrame) {
     // out of range becomes 511: no such system call, so the `_` arm).
     let nr_spec = crate::spec::index_nospec_or(nr as usize, 511, 511) as u64;
     let a = [frame.regs[0], frame.regs[1], frame.regs[2], frame.regs[3], frame.regs[4], frame.regs[5]];
-    SYSCALLS.fetch_add(1, Ordering::Relaxed);
+    { let c = &sched::percpu().syscalls; c.store(c.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed); } // per-CPU statistic: a lost increment (IRQ in between) does not matter
     me.syscall_x0.store(a[0], Ordering::Relaxed);
     me.cur_nr.store(nr, Ordering::Relaxed);
     if me.proc.seccomp_on.load(Ordering::Acquire) {

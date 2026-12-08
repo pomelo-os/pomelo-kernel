@@ -151,6 +151,11 @@ def cases():
              expect_panic=[r'PANIC on cpu \d: kernel stack overflow: task "init" pid \d+ tid \d+ \(sp 0x', "ktest: m37: overflowing this task's kernel stack now"]),
         Case("m37-kstack-guardptr-smp2", "m37 ptr", cpu="max", smp=2, gic=3, mem="256M", append="arm64.test_kstack",
              expect_panic=[r'kernel stack overflow: task "init" pid \d+ tid \d+ accessed its stack guard page at 0x', "ktest: m37: overflowing this task's kernel stack now"]),
+        # per-CPU kernel heap cache + path resolution (ktest_heap.rs): random-size buffers from 4 threads, cross-CPU frees, leak accounting, edge cases of path walking
+        Case("m39-heap-paths-smp4", "m39", cpu="max", smp=4, gic=3, mem="512M"),
+        Case("m39-heap-paths-smp1-a72-gic2", "m39", cpu="cortex-a72", smp=1, gic=2, mem="512M"),
+        Case("m39-heap-paths-smp3-gic2", "m39", cpu="max", smp=3, gic=2, mem="512M"),
+        Case("m39-heap-paths-nocache-smp4", "m39", cpu="max", smp=4, gic=3, mem="512M", append="heap.pcpu=0"),
         Case("m7-wirenet-smp2", "m7", cpu="max", smp=2, gic=3, net=True),
         Case("m7-wirenet-smp1-a72-gic2", "m7", cpu="cortex-a72", smp=1, gic=2, net=True),
         # network DoS hardening: the NIC is wired to a Python L2 peer (tools/arm64-netdos-host.py) that forges frames; "perf" = numbers over user networking

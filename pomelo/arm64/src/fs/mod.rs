@@ -233,6 +233,9 @@ pub struct Inode {
     /// Control files that take secrets (a WiFi passphrase): the kernel-side copy of every write buffer is zeroized once the
     /// write handler has returned (`File::wipes_write_buf`).
     pub wipe: AtomicBool,
+    /// Something is mounted on this directory (set by `mount_on` before the mount is visible, cleared by `umount`): path walks skip the
+    /// mount table, and its lock, for every component without the flag.
+    mounted: AtomicBool,
 }
 
 static NEXT_INO: AtomicU64 = AtomicU64::new(2);
@@ -253,6 +256,7 @@ impl Inode {
             maxsz: core::sync::atomic::AtomicU64::new(MAX_FILE_SIZE),
             wx: core::sync::atomic::AtomicU64::new(0),
             wipe: AtomicBool::new(false),
+            mounted: AtomicBool::new(false),
         })
     }
 
@@ -797,16 +801,23 @@ impl Backing for InodeBacking {
 // The tree: root, mounts, path walking
 // -------------------------------------------------------------------------------------------------------------
 
-static ROOT: Spinlock<Option<Arc<Inode>>> = Spinlock::new(None);
-static MOUNTS: Spinlock<Vec<(usize, Arc<Inode>, String)>> = Spinlock::new(Vec::new());
+/// The root directory: set once at boot (`init_root`, the reference is leaked on purpose), read lock-free by every path walk.
+static ROOT: core::sync::atomic::AtomicPtr<Inode> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+/// (key of the directory mounted on, the mounted file system's root, description, the directory (weak: its `mounted` flag is cleared on umount)).
+static MOUNTS: Spinlock<Vec<(usize, Arc<Inode>, String, alloc::sync::Weak<Inode>)>> = Spinlock::new(Vec::new());
 
 pub fn root() -> Arc<Inode> {
-    ROOT.lock().clone().expect("no root file system")
+    let p = ROOT.load(Ordering::Acquire);
+    assert!(!p.is_null(), "no root file system");
+    unsafe {
+        Arc::increment_strong_count(p as *const Inode);
+        Arc::from_raw(p as *const Inode)
+    }
 }
 
 pub fn init_root() -> Arc<Inode> {
     let r = Inode::new_dir(0o755);
-    *ROOT.lock() = Some(r.clone());
+    ROOT.store(Arc::into_raw(r.clone()) as *mut Inode, Ordering::Release);
     r
 }
 
@@ -820,10 +831,11 @@ pub fn mount_on(target: &Arc<Inode>, fs_root: Arc<Inode>, desc: &str) -> Result<
         return Err(ENOTDIR);
     }
     let mut m = MOUNTS.lock();
-    if m.iter().any(|(k, _, _)| *k == key(target)) {
+    if m.iter().any(|(k, _, _, _)| *k == key(target)) {
         return Err(EBUSY);
     }
-    m.push((key(target), fs_root, String::from(desc)));
+    m.push((key(target), fs_root, String::from(desc), Arc::downgrade(target)));
+    target.mounted.store(true, Ordering::Release); // the walk checks the flag first, then the table (under its lock)
     Ok(())
 }
 
@@ -831,17 +843,33 @@ pub fn mount_on(target: &Arc<Inode>, fs_root: Arc<Inode>, desc: &str) -> Result<
 pub fn umount(fs_root: &Arc<Inode>) -> Result<(), Errno> {
     let mut m = MOUNTS.lock();
     let n = m.len();
-    m.retain(|(_, r, _)| !Arc::ptr_eq(r, fs_root));
+    let mut gone = Vec::new();
+    m.retain(|(_, r, _, t)| {
+        let keep = !Arc::ptr_eq(r, fs_root);
+        if !keep {
+            gone.push(t.clone());
+        }
+        keep
+    });
+    for t in gone {
+        if let Some(t) = t.upgrade() {
+            // still mounted on by something else? (one entry per directory: `mount_on` refuses a second)
+            t.mounted.store(m.iter().any(|(k, _, _, _)| *k == key(&t)), Ordering::Release);
+        }
+    }
     if m.len() == n { Err(EINVAL) } else { Ok(()) }
 }
 
 pub fn mount_list() -> Vec<String> {
-    MOUNTS.lock().iter().map(|(_, _, d)| crate::mntflags::decorate(d)).collect()
+    MOUNTS.lock().iter().map(|(_, _, d, _)| crate::mntflags::decorate(d)).collect()
 }
 
 fn cross(i: Arc<Inode>) -> Arc<Inode> {
+    if !i.mounted.load(Ordering::Acquire) {
+        return i;
+    }
     let m = MOUNTS.lock();
-    for (k, r, _) in m.iter() {
+    for (k, r, _, _) in m.iter() {
         if *k == key(&i) {
             return r.clone();
         }
@@ -868,129 +896,268 @@ fn join(base: &str, path: &str) -> String {
     }
 }
 
-/// The root directory of the calling process (`chroot`), a normalised global path.
-fn jail_path() -> String {
-    crate::sched::try_cur().map(|t| t.proc.fs().lock().root.clone()).unwrap_or_else(|| String::from("/"))
+/// The root directory of the calling process (`chroot`), a normalised global path (a shared string: no copy).
+fn jail_path() -> Arc<str> {
+    match crate::sched::try_cur() {
+        Some(t) => t.proc.with_fs(|g| g.root.clone()),
+        None => Arc::from("/"),
+    }
 }
 
-type Stack = Vec<(String, Arc<Inode>)>;
+/// Entries kept inline by `PStack` before it spills to the heap (a path that is deeper than this still works).
+const PSTACK_INLINE: usize = 16;
 
-/// Walk `full` starting from (`stack`, its last inode).  `depth`: the number of entries of `stack` that are the root
-/// (`..` never goes above it); an absolute `full` starts at the root again.
-fn walk(root_stack: &Stack, root_inode: &Arc<Inode>, start: Stack, full: &str, follow: bool, perm: bool) -> Result<(Stack, Arc<Inode>, bool), Errno> {
-    let trailing_slash = full.ends_with('/');
-    let depth = root_stack.len();
-    let mut work: VecDeque<String> = full.split('/').filter(|s| !s.is_empty()).map(String::from).collect();
-    let mut stack = if full.starts_with('/') { root_stack.clone() } else { start };
-    let mut cur = stack.last().map(|(_, i)| i.clone()).unwrap_or_else(|| root_inode.clone());
-    let mut links = 0;
-    while let Some(name) = work.pop_front() {
-        if name == "." {
-            continue;
+/// The entries of the path walked so far: (end of the entry's name in the walker's path buffer, inode).  The first
+/// `PSTACK_INLINE` entries live inline, so the usual short path walk allocates nothing.
+struct PStack {
+    inl: [Option<(usize, Arc<Inode>)>; PSTACK_INLINE],
+    n: usize,
+    spill: Vec<(usize, Arc<Inode>)>,
+}
+
+impl PStack {
+    fn new() -> PStack {
+        PStack { inl: [const { None }; PSTACK_INLINE], n: 0, spill: Vec::new() }
+    }
+
+    fn len(&self) -> usize {
+        self.n + self.spill.len()
+    }
+
+    fn push(&mut self, e: (usize, Arc<Inode>)) {
+        if self.n < PSTACK_INLINE {
+            self.inl[self.n] = Some(e);
+            self.n += 1;
+        } else {
+            self.spill.push(e);
         }
-        if name == ".." {
-            if stack.len() > depth {
-                stack.pop();
+    }
+
+    fn pop(&mut self) -> Option<(usize, Arc<Inode>)> {
+        if let Some(e) = self.spill.pop() {
+            return Some(e);
+        }
+        if self.n == 0 {
+            return None;
+        }
+        self.n -= 1;
+        self.inl[self.n].take()
+    }
+
+    fn last(&self) -> Option<&(usize, Arc<Inode>)> {
+        if let Some(e) = self.spill.last() {
+            return Some(e);
+        }
+        if self.n == 0 { None } else { self.inl[self.n - 1].as_ref() }
+    }
+
+    fn truncate(&mut self, len: usize) {
+        while self.len() > len {
+            self.pop();
+        }
+    }
+}
+
+/// Path walking state: the entries of the path so far (`ents`), and, when the caller wants the normalised path, that path
+/// as one string (`pbuf`, "/a/b/c": entry i ends at its recorded offset).  `depth` entries are the root (`..` never goes above them;
+/// an absolute path or absolute symlink starts there again); `root` is the directory of an empty stack.
+struct Walker {
+    ents: PStack,
+    pbuf: String,
+    want_path: bool,
+    depth: usize,
+    depth_end: usize,
+    root: Arc<Inode>,
+}
+
+/// Components of a path fragment that are neither empty nor ".".
+fn trivial(s: &str) -> bool {
+    s.split('/').all(|c| c.is_empty() || c == ".")
+}
+
+impl Walker {
+    fn new(root: Arc<Inode>, want_path: bool, cap: usize) -> Walker {
+        Walker { ents: PStack::new(), pbuf: if want_path { String::with_capacity(cap) } else { String::new() }, want_path, depth: 0, depth_end: 0, root }
+    }
+
+    fn cur(&self) -> Arc<Inode> {
+        self.ents.last().map(|e| e.1.clone()).unwrap_or_else(|| self.root.clone())
+    }
+
+    /// Back to the root.
+    fn reset(&mut self) {
+        self.ents.truncate(self.depth);
+        self.pbuf.truncate(self.depth_end);
+    }
+
+    /// What has been walked so far becomes the root (the chroot directory).
+    fn seal_root(&mut self) {
+        self.depth = self.ents.len();
+        self.depth_end = self.pbuf.len();
+        self.root = self.cur();
+    }
+
+    /// Walk `full` starting from the current state (an absolute `full` starts at the root).  `perm`: check search permission and
+    /// protected_symlinks.  Returns whether `full` ended in a slash.
+    fn walk(&mut self, full: &str, follow: bool, perm: bool) -> Result<bool, Errno> {
+        let trailing_slash = full.ends_with('/');
+        if full.starts_with('/') {
+            self.reset();
+        }
+        // The text still to be walked: `full` from `base_off`, and the targets of the symlinks being followed (frames, innermost last;
+        // (index+1 into `keep`, offset)), whose inodes are kept alive in `keep` while their text is read.
+        let mut base_off = 0usize;
+        let mut keep: Vec<Arc<Inode>> = Vec::new();
+        let mut frames: Vec<(usize, usize)> = Vec::new();
+        let mut links = 0;
+        fn frag<'a>(full: &'a str, keep: &'a [Arc<Inode>], src: usize) -> &'a str {
+            if src == 0 {
+                return full;
             }
-            cur = stack.last().map(|(_, i)| i.clone()).unwrap_or_else(|| root_inode.clone());
-            continue;
+            match &keep[src - 1].kind {
+                Kind::Symlink(t) => t.as_str(),
+                _ => "",
+            }
         }
-        if name.len() > 255 {
-            return Err(ENAMETOOLONG);
-        }
-        if !cur.is_dir() {
-            return Err(ENOTDIR);
-        }
-        if perm && !crate::cred::search_ok(&cur) {
-            return Err(EACCES); // no search (x) permission on a directory of the path
-        }
-        let child = cur.child(&name)?.ok_or(ENOENT)?;
-        let child = cross(child);
-        let last = work.iter().all(|s| s == "." || s.is_empty());
-        if let Kind::Symlink(t) = &child.kind {
-            if !last || follow || trailing_slash {
-                if perm {
-                    crate::cred::symlink_follow_ok(&cur, &child)?; // protected_symlinks
-                }
-                links += 1;
-                if links > MAX_SYMLINKS {
-                    return Err(ELOOP);
-                }
-                if t.starts_with('/') {
-                    stack = root_stack.clone();
-                    cur = root_inode.clone();
-                }
-                for c in t.split('/').filter(|s| !s.is_empty()).rev() {
-                    work.push_front(String::from(c));
+        loop {
+            let (src, off) = frames.last().copied().unwrap_or((0, base_off));
+            let rest = &frag(full, &keep, src)[off..];
+            let t = rest.trim_start_matches('/');
+            if t.is_empty() {
+                if frames.pop().is_none() {
+                    break;
                 }
                 continue;
             }
+            let clen = t.find('/').unwrap_or(t.len());
+            let name = &t[..clen];
+            let new_off = off + (rest.len() - t.len()) + clen;
+            match frames.last_mut() {
+                Some(f) => f.1 = new_off,
+                None => base_off = new_off,
+            }
+            if name == "." {
+                continue;
+            }
+            if name == ".." {
+                if self.ents.len() > self.depth {
+                    self.ents.pop();
+                    let end = self.ents.last().map(|e| e.0).unwrap_or(0);
+                    if self.want_path {
+                        self.pbuf.truncate(end);
+                    }
+                }
+                continue;
+            }
+            if name.len() > 255 {
+                return Err(ENAMETOOLONG);
+            }
+            let cur = self.ents.last().map(|e| &e.1).unwrap_or(&self.root);
+            if !cur.is_dir() {
+                return Err(ENOTDIR);
+            }
+            if perm && !crate::cred::search_ok(cur) {
+                return Err(EACCES); // no search (x) permission on a directory of the path
+            }
+            let child = cur.child(name)?.ok_or(ENOENT)?;
+            let child = cross(child);
+            if let Kind::Symlink(t) = &child.kind {
+                // is everything that remains (this fragment, the ones below it) just "." and slashes?
+                let last = frames.iter().all(|&(s, o)| trivial(&frag(full, &keep, s)[o..])) && trivial(&full[base_off..]);
+                if !last || follow || trailing_slash {
+                    if perm {
+                        crate::cred::symlink_follow_ok(cur, &child)?; // protected_symlinks
+                    }
+                    links += 1;
+                    if links > MAX_SYMLINKS {
+                        return Err(ELOOP);
+                    }
+                    let absolute = t.starts_with('/');
+                    if absolute {
+                        self.reset();
+                    }
+                    keep.push(child);
+                    frames.push((keep.len(), 0));
+                    continue;
+                }
+            }
+            if self.want_path {
+                self.pbuf.push('/');
+                self.pbuf.push_str(name);
+            }
+            self.ents.push((self.pbuf.len(), child));
         }
-        stack.push((name, child.clone()));
-        cur = child;
+        Ok(trailing_slash)
     }
-    Ok((stack, cur, trailing_slash))
 }
 
-/// Resolve `path` (relative to the directory path `base`, a global path).  `follow`: follow a symlink in the last
-/// component.  A process that called `chroot` cannot name anything above its root: absolute paths and absolute
-/// symlinks start there and `..` stops there.  The returned path is global (jail prefix included).
-pub fn resolve(base: &str, path: &str, follow: bool) -> Result<Resolved, Errno> {
+/// The directory a relative `path` starts from and everything else `resolve` needs, then the walk itself.  `want_path`: build the
+/// normalised path too.
+fn resolve_walk(base: &str, path: &str, follow: bool, want_path: bool) -> Result<(Arc<Inode>, String), Errno> {
     if path.is_empty() {
         return Err(ENOENT);
     }
     if path.len() > 4096 {
         return Err(ENAMETOOLONG);
     }
-    let global_root = cross(root());
     let jail = jail_path();
-    let (jstack, jinode) = if jail == "/" {
-        (Vec::new(), global_root.clone())
-    } else {
-        let (st, cur, _) = walk(&Vec::new(), &global_root, Vec::new(), &jail, true, false)?;
-        (st, cur)
-    };
+    let mut w = Walker::new(cross(root()), want_path, if want_path { base.len() + path.len() + 2 } else { 0 });
+    let jailed = &*jail != "/";
+    if jailed {
+        w.walk(&jail, true, false)?;
+        w.seal_root();
+    }
     // Relative names start at `base`, which is a global path: find it under the root first.
-    let (start, full) = if path.starts_with('/') {
-        (Vec::new(), String::from(path))
-    } else {
-        let rel = if jail == "/" {
+    if !path.starts_with('/') {
+        let rel = if !jailed {
             Some(base)
-        } else if base == jail {
+        } else if base == &*jail {
             Some("/")
         } else {
-            base.strip_prefix(jail.as_str()).filter(|r| r.starts_with('/'))
+            base.strip_prefix(&*jail).filter(|r| r.starts_with('/'))
         };
         match rel {
             Some(r) => {
-                let (st, _, _) = walk(&jstack, &jinode, Vec::new(), r, true, false)?;
-                (st, String::from(path))
+                w.walk(r, true, false)?;
             }
-            None => (jstack.clone(), String::from(path)), // cwd outside the jail: start at the jail root
+            None => w.reset(), // cwd outside the jail: start at the jail root
         }
-    };
-    let (stack, cur, trailing_slash) = walk(&jstack, &jinode, start, &full, follow, true)?;
-    let mut p = String::new();
-    for (n, _) in &stack {
-        p.push('/');
-        p.push_str(n);
     }
-    if p.is_empty() {
-        p.push('/');
-    }
+    let trailing_slash = w.walk(path, follow, true)?;
+    let cur = w.cur();
     if trailing_slash && !cur.is_dir() {
         return Err(ENOTDIR);
     }
-    Ok(Resolved { inode: cur, path: p })
+    if !want_path {
+        return Ok((cur, String::new()));
+    }
+    let mut p = core::mem::take(&mut w.pbuf);
+    if p.is_empty() {
+        p.push('/');
+    }
+    Ok((cur, p))
+}
+
+/// Resolve `path` (relative to the directory path `base`, a global path).  `follow`: follow a symlink in the last
+/// component.  A process that called `chroot` cannot name anything above its root: absolute paths and absolute
+/// symlinks start there and `..` stops there.  The returned path is global (jail prefix included).
+pub fn resolve(base: &str, path: &str, follow: bool) -> Result<Resolved, Errno> {
+    let (inode, path) = resolve_walk(base, path, follow, true)?;
+    Ok(Resolved { inode, path })
+}
+
+/// `resolve` for callers that only need the inode (stat, access, ...): the normalised path is not built.
+pub fn resolve_inode(base: &str, path: &str, follow: bool) -> Result<Arc<Inode>, Errno> {
+    Ok(resolve_walk(base, path, follow, false)?.0)
 }
 
 /// The path as the calling process sees it (without its chroot prefix).
 pub fn user_path(global: &str) -> String {
     let jail = jail_path();
-    if jail == "/" {
+    if &*jail == "/" {
         return String::from(global);
     }
-    match global.strip_prefix(jail.as_str()) {
+    match global.strip_prefix(&*jail) {
         Some("") => String::from("/"),
         Some(r) if r.starts_with('/') => String::from(r),
         _ => String::from("/"),
@@ -1006,11 +1173,7 @@ pub fn check_access(inode: &Inode, want: u32) -> Result<(), Errno> {
 /// AF_UNIX bind: create the S_IFSOCK name `path` (relative to the caller's cwd) owned by the caller.  Returns (canonical path, inode number).
 pub fn sock_node_create(path: &str) -> Result<(String, u64), Errno> {
     let p = crate::sched::cur().proc.clone();
-    let (cwd, umask) = {
-        let f = p.fs();
-        let g = f.lock();
-        (g.cwd.clone(), g.umask)
-    };
+    let (cwd, umask) = p.with_fs(|g| (g.cwd.clone(), g.umask));
     let (dir, dpath, name) = resolve_parent(&cwd, path)?;
     if dir.read_only() {
         return Err(EROFS);
@@ -1031,7 +1194,7 @@ pub fn sock_node_create(path: &str) -> Result<(String, u64), Errno> {
 
 /// AF_UNIX connect / sendto: the S_IFSOCK name `path` must exist and the caller needs write permission on it.  Returns (canonical path, inode number).
 pub fn sock_node_lookup(path: &str) -> Result<(String, u64), Errno> {
-    let cwd = crate::sched::cur().proc.fs().lock().cwd.clone();
+    let cwd = crate::sched::cur().proc.with_fs(|g| g.cwd.clone());
     let r = resolve(&cwd, path, true)?;
     if r.inode.mode.load(Ordering::Relaxed) & S_IFMT != S_IFSOCK {
         return Err(ECONNREFUSED);
@@ -1138,7 +1301,11 @@ impl Drop for File {
 
 impl File {
     pub fn new(ops: Box<dyn FileOps>, flags: u32, path: &str) -> Arc<File> {
-        Arc::new(File { ops, flags: AtomicU32::new(flags), pos: Spinlock::new(0), path: String::from(path), charge: core::sync::atomic::AtomicU64::new(0) })
+        Self::with_path(ops, flags, String::from(path))
+    }
+    /// `new` taking over an already built path string (no copy).
+    pub fn with_path(ops: Box<dyn FileOps>, flags: u32, path: String) -> Arc<File> {
+        Arc::new(File { ops, flags: AtomicU32::new(flags), pos: Spinlock::new(0), path, charge: core::sync::atomic::AtomicU64::new(0) })
     }
     /// See `FileOps::wipe_write_buf`.
     pub fn wipes_write_buf(&self) -> bool {
@@ -1471,7 +1638,7 @@ pub fn open_at(base: &str, path: &str, flags: u32, mode: u32, umask: u32) -> Res
         Kind::Fifo(p) => pipe::open_fifo(p, flags)?,
         _ => Box::new(InodeFile { inode: inode.clone() }),
     };
-    let file = File::new(ops, flags & !(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC | O_NOCTTY), &resolved.path);
+    let file = File::with_path(ops, flags & !(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC | O_NOCTTY), resolved.path);
     if flags & O_NOCTTY == 0 && matches!(inode.kind, Kind::Char(dev::CharDev::Pts(_))) {
         tty::open_ctty(&file);
     }

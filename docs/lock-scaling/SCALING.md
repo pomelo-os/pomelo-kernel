@@ -171,7 +171,7 @@ it will grow with CPU count since it is one lock for the whole machine and is he
   arm64 weakness is allocation-heavy metadata paths and process/thread lifecycle (thread_cs x4 1.33, fork x4 1.27).
 * arm64 locks mask IRQs (x86 kernel code runs with IRQs off anyway), the arm64 lock has no deadlock watchdog/TLB-shootdown service in its spin loop (x86's has), and is not fair on either.
 
-## Plan (ranked by benefit/risk; none implemented; estimates are reasoning, not measurements)
+## Plan (ranked by benefit/risk; items 1, 2, 4, 6 and 8 are implemented, see "Implemented" at the end; the estimates are reasoning, not measurements)
 Order of work for after the integrator lands.  "Hunks" are the places in `sec2/ac/pomelo/arm64/src` (heap = `pomelo/src/mm/heap.rs`, shared with x86).
 1. Cut allocations in path resolution and per-syscall helpers (VFS).  Why: ~30 heap allocs per openat (String join in `resolve`, `VecDeque<String>` + `Vec<(String,Arc<Inode>)>` in `walk`, `jail_path()` and `cwd()`
    String clones, `path_arg`, `File.path` String, `base_of`).  Do: walk over `&str` slices with a fixed `[ (&str,&Arc<Inode>); 16 ]` stack / SmallVec, `Arc<str>` for cwd/root/File.path, no clone when path is absolute.
@@ -206,3 +206,224 @@ Order of work for after the integrator lands.  "Hunks" are the places in `sec2/a
     (tcp.rs:1294) clones all conns under CONNS: iterate in chunks; (e) `TIMERS` is a sorted Vec with `remove(0)` and an O(n) `retain` in `cancel_timers`: use a BinaryHeap/timer wheel with lazy cancellation; (f) `FdTable::alloc` is an O(open fds) scan: keep a lowest-free hint;
     (g) replace the test-and-set loop by a ticket lock (fairness) or `wfe`/`sev` waiting (QEMU: fewer host CPU cycles burned by spinning vCPUs).  Risk: (a) medium (a lock used from an IRQ by mistake deadlocks), the rest low.
 Suggested order: 1 -> 2 -> 4 -> 6 (all small, measurable with m38 open/stat) -> 3 -> 7 -> 8/9/10 -> 5.  After each step re-run `ktest m38` (smp1 N=1 is the efficiency baseline; do not trust x2/x4 above ~2.0 for syscall-light ops because of the emulator ceiling).
+
+
+## Implemented (round 2: plan items 1, 2, 4, 6, 8 and the small-I/O buffer; measured against the original tree)
+
+Everything below is in the tree `lock2` (= the main tree at 2bc8cbb plus these changes).  Nothing was reverted: every step helped or was neutral and kept all tests green.
+Images compared (all built from the same tree, `./build-arm64.sh`): **base** = unchanged; **step 1** = path-resolution allocations; **step 2** = step 1 + per-CPU heap cache
+(`heap.pcpu=0` on the kernel command line switches the cache off in the same image: "cache off"); **step 3** = step 2 + the low-risk items.
+
+### What changed
+1. **Fewer heap allocations in the VFS paths** (`fs/mod.rs`, `syscall/fsops.rs`, `uaccess.rs`, `task.rs`, `exec.rs`, `fs/procfs.rs`).
+   * `fs::walk`/`resolve` rewritten around a `Walker`: path text is walked as `&str` slices (symlink targets are frames over the symlink inode, no `VecDeque<String>`), the entry
+     stack is inline for the first 16 components (`PStack`, spills to a `Vec` beyond), the normalised path is ONE `String` built in place (and not at all for `resolve_inode()`,
+     used by the stat family, faccessat, readlinkat, utimensat and statfs, which only need the inode).  `..` pops by truncating that string; a chroot is the first `depth`
+     entries, so "back to the root" is a truncate instead of a clone.  Semantics unchanged (checked below).
+   * `FsState.cwd/root` are `Arc<str>` (a lookup takes a reference count, not a copy), `Process::with_fs()` reads them without cloning the `Arc<Spinlock<FsState>>`,
+     `base_of()` borrows the directory fd's path (`Base` enum), `path_arg()` reads the user string into an inline buffer (`uaccess::SStr`, 160 bytes, spills to a `Vec`; same 4096/ENAMETOOLONG/EINVAL rules),
+     `File::with_path()` takes over the already built path string, `readlinkat` no longer clones the target.
+   * `read/write/pread64/pwrite64`: the bounce buffer is on the stack up to 256 bytes (`IoBuf`), zeroed as before; the secret-wipe of `wipe_write_buf()` files is unchanged.
+2. **Per-CPU free-block cache in front of the global heap** (`mm/shared/mod.rs`, `mm/shared/heap_hooks.inc`, `build.rs`, `sched.rs` idle flush, `main.rs`).
+   * `pomelo/src/mm/heap.rs` is NOT edited.  It declares its own `#[global_allocator]`, and a crate can have one, so `pomelo/arm64/build.rs` derives `$OUT_DIR/heap_raw.rs` from it
+     (drops that one line and the `//!` docs, appends `heap_hooks.inc`: batch alloc/free under one lock acquisition, a lock-free copy of the region list); it fails the build if the
+     attribute is not found exactly once.  The cost: the arm64 build now compiles one host program, so it needs a host `cc` (BUILD.md, build-arm64.sh updated).
+   * Per CPU and per size class (16..512 B in steps of 16, the heap's own small classes) a stack of free blocks; `alloc`/`dealloc` touch it with IRQs masked (+ compiler fences), no lock and no
+     atomic read-modify-write; refill/flush move 4..16 blocks (about 2 KiB) per global-lock acquisition, a class holds at most 2 batches (<= 4 KiB, ~100 KiB per CPU worst case).
+     Allocation from IRQ context is safe (IRQs are masked inside; a `busy` flag sends a recursive call, e.g. from a panic inside the section, straight to the heap).  A block freed on another CPU
+     joins the freeing CPU's stack.  A CPU that was idle for two ticks gives everything back (`flush_cpu` from `sched::tick_hook`).  Larger or over-aligned requests, and everything with `heap.pcpu=0`, go to the heap as before.
+   * Accounting and checks: `heap::used()` subtracts the blocks parked in the stacks (the leak checks of the self-test / `/proc/meminfo` count as before); `grown_frames()` unchanged; the heap's
+     `dealloc` checks (16-byte alignment, pointer inside a heap region) are repeated against a seqlock copy of the region list on every free, and a double free of the block on top of a stack panics (the heap's
+     own small cache never detected that).  No zeroing/poisoning existed before and none was added or removed (contents are untouched except the 8-byte link, exactly like the heap's cache);
+     secrets are still wiped by their owners (`secstat::wipe`, `wipe_write_buf`).
+   * `/proc/heapstat` (mode 0444): used, allocs, deallocs, global-lock acquisitions, cache hits/refills/flushes, cached bytes, uncached allocations by size.
+3. **Low-risk items**: `WaitQueue` keeps an announced-waiter count (`wait_until` announces + full fence BEFORE it evaluates the condition, wakers fence AFTER changing state and skip the lock when the count is 0:
+   `fs::notify()`/POLL_WQ and every pipe/socket/signal wake without a poller no longer touches a lock); `fs::cross()` skips the mount table (and its lock) for every directory without the new `Inode.mounted` flag and `fs::root()` is a
+   lock-free load (`ROOT` is an `AtomicPtr`, set once); `SYSCALLS` and `SWITCHES` are per-CPU counters (summed on read; `SYSCALLS` was never read).  Plan items 3, 5, 7, 9 and 10 were not attempted.
+
+### Verification of the semantics (nothing weakened)
+* **Differential test of the path walker**: a special kernel build (`docs/lock-scaling/walkdiff/`: the OLD `resolve` copied next to the new one, `/proc/walkdiff`) fed by `ktest p-walkdiff` (utest/ktest_heap.rs):
+  120,072 random paths x 3 results compared (old `resolve` vs new `resolve` vs new `resolve_inode`: inode identity, normalised path, errno): 0 differences.  Tree: nested dirs, ~25 symlinks (relative, absolute, loops, 40/41/45-link chains,
+  link to a link to ".."), 255/256-byte names, `..` chains, trailing slashes, a dir without search permission, a 0600 dir; bases include symlinks, missing paths and "/w/a/.."; as root, as uid 1000, and in five chroots (one chosen through a symlink);
+  outcome mix of the old implementation: 48.0k OK, 62.6k ENOENT, 6.1k ENOTDIR, 3.1k ELOOP, 0.3k EACCES, 11 ENAMETOOLONG.  /proc paths are compared by path (dynamic inodes are new on every lookup).
+* New tests, group `m39` (4 cases in `arm64-user-test.py`: smp4, smp1/a72/gic2, smp3/gic2, smp4 with `heap.pcpu=0`; 38-39 checks each): 4 threads x 4000 random-size kernel buffers (1..6000 B), 2 producer + 2 consumer threads
+  over datagram socketpairs (blocks allocated on one CPU, freed on another; payload pattern checked), global-lock acquisitions < 1/4 of the heap calls, cache hit rate, `cached_bytes` < 16 KiB after the CPUs went idle, no heap/frame
+  leak, 6000 lookups without a leak; path edge cases (40 symlinks OK / 41st ELOOP, 4096-byte path OK / 4097 ENAMETOOLONG, 255/256-byte names, 40 nested directories and `..` back out, chdir/getcwd/openat(dirfd)/readlinkat, chroot with absolute
+  and `..` symlinks, `..` above the root, a directory fd opened outside the jail, uid 1000 denied on a 0700 directory in a symlink / `..` / direct walk); a poll/epoll ping-pong that fails on any 5 s timeout (lost wake-up).
+  The path checks pass unchanged on the ORIGINAL image (they pin the old behaviour).
+* Suites: `./run-arm64-tests.sh all`: virt 19/19, a53 9/9, pi: the 4 cases that need no busybox pass (the 3 busybox cases cannot run here, as before);
+  user suite `arm64-user-test.py --jobs 3`: 84 cases / 3838 checks (80 / 3683 before + the 4 m39 cases) all pass; with the step-1-only image the old 80 cases / 3683 checks passed too.
+
+### Result A: allocations and global heap lock acquisitions per call (deterministic; `ktest p-heapcnt`, `-smp 1`, per call, steady state)
+| call | base: allocs / lock acq. | step 1 | step 1+2 | all |
+|---|---|---|---|---|
+| openat+close /tmp/bench | 14 / 28 | 3 / 6 | 3 / **0** | 3 / 0 |
+| openat+close /tmp/a/b/c/d/e/f/g (7 components) | 23 / 46 | 3 / 6 | 3 / 0 | 3 / 0 |
+| stat /tmp/bench | 11 / 22 | **0** / 0 | 0 / 0 | 0 / 0 |
+| stat /tmp/a/b/c/d/e/f/g | 20 / 40 | 0 / 0 | 0 / 0 | 0 / 0 |
+| pwrite or pread 16 B | 1 / 2 | 1 / 2 | 1 / 0 | 0 / 0 |
+| mmap+munmap 4 KiB | 1 / 2 | 1 / 2 | 1 / 0 | 1 / 0 |
+| pipe2 + 2 x close | 8 / 16 | 8 / 16 | 8 / 0 | 8 / 0 |
+| fork+exit+wait | 25 / 50 | 23 / 46 | 23 / 16 | 23 / 16 |
+| fork+exec(/init)+wait | 76 / 152 | 67 / 134 | 67 / 24 | 67 / 24 |
+(The remaining 3 allocations of an open are the file path string, `Box<InodeFile>` and `Arc<File>`.  fork/exec keep 16 / 24 acquisitions because their larger blocks (> 512 B: task, mm, page-table bookkeeping) are not cached.)
+Under the 4-thread stress of m39 the cache turned 107k heap calls into 5.7k lock acquisitions (5%), 1.4k refills, 1.3k flushes.
+
+### Result B: instruction counts (`-icount shift=0`, `ktest p-bench`, uid 0; 1 ns = 1 instruction; deterministic except fork +-1500)
+| call | previous baseline | base (re-measured, identical) | step 1 | step 1+2 | cache off | all (final image) |
+|---|---|---|---|---|---|---|
+| getpid | 247 | 247 | 247 | 247 | 247 | 254 |
+| openat+close | 5667 | 5667 | 3987 (-30%) | 3957 | 4203 | 3822 (-33%) |
+| stat | 4708 | 4708 | 2793 (-41%) | 2793 | 2793 | 2672 (-43%) |
+| pread 16 B | 962 | 962 | 1012 | 1002 | 1084 | 944 (-2%) |
+| pwrite 16 B | 1165 | 1165 | 1215 | 1205 | 1287 | 1147 (-2%) |
+| mmap+munmap | 3183 | 3183 | 3233 | 3223 | 3305 | 3239 (+1.8%) |
+| fork+exit+wait | ~80100 | 80401 | 82463 | 82619 | 84347 | 82219 (+2.3%, inside the +-1500 noise band, not significant) |
+| pipe round trip | 5587 | 5587 | 5887 | 5827 | 6319 | 5641 (+1%) |
+Notes: the "step 1" column carries the call-counting wrapper (two atomic increments per heap call, +50 instructions per alloc/free pair), which the later columns replace by plain per-CPU counters;
+the cache path is cheaper than the lock path ("cache off" 4203 vs 3957 for open).  Net effect on single-CPU instruction counts: open/stat 30-43% fewer, everything else within about +-2%.
+Boot (`arm64.boot_time`): instruction-count boot to `starting /init` base 61.73 ms (smp1) / 92.72 ms (smp4) -> final 61.84 / 93.31 (+0.2% / +0.6%); wall clock, 25 alternating runs on -smp 4, median to `starting /init`: base 125.6 ms, step 1+2 131.4 ms, final 127.0 ms
+(min-max 116-144 ms: host load; the final-vs-base +1.1% is inside that spread, and step 1+2 at +4.6% vs final at +1.1% shows how much of it is noise: both run the same cache code).
+
+### Result C: m38 scalability, -smp 4 (median of 5 boots, ops/s; the images of one round ran concurrently, rounds alternate smp4/smp1; host load average 2-8 from other agents; x4 = N=4 / N=1 of the same tree)
+Run A (base, step 1, step 1+2, step 1+2 with the cache off), 200000 iterations per thread:
+| op | tree | N=1 | N=2 | N=4 | x4 | spread% (max of N) |
+|---|---|---|---|---|---|---|
+| open_sep | base (original) | 54,359 | 62,945 | 64,714 | 1.19 | 10 |
+| open_sep | step 1 | 76,121 | 103,181 | 155,175 | 2.04 | 6 |
+| open_sep | step 1+2 | 77,991 | 114,071 | 169,151 | 2.17 | 17 |
+| open_sep | step 1+2, cache off (heap.pcpu=0) | 71,446 | 97,553 | 151,018 | 2.11 | 8 |
+| open_same | base (original) | 53,944 | 60,867 | 63,666 | 1.18 | 58 |
+| open_same | step 1 | 74,230 | 98,431 | 154,636 | 2.08 | 10 |
+| open_same | step 1+2 | 77,580 | 115,864 | 172,865 | 2.23 | 32 |
+| open_same | step 1+2, cache off (heap.pcpu=0) | 71,593 | 98,553 | 149,586 | 2.09 | 15 |
+| stat_sep | base (original) | 73,246 | 78,985 | 81,545 | 1.11 | 13 |
+| stat_sep | step 1 | 128,506 | 163,536 | 293,169 | 2.28 | 8 |
+| stat_sep | step 1+2 | 130,383 | 193,570 | 325,519 | 2.50 | 19 |
+| stat_sep | step 1+2, cache off (heap.pcpu=0) | 133,614 | 180,706 | 303,193 | 2.27 | 8 |
+| stat_same | base (original) | 73,613 | 79,259 | 82,308 | 1.12 | 20 |
+| stat_same | step 1 | 127,923 | 166,284 | 295,636 | 2.31 | 29 |
+| stat_same | step 1+2 | 127,308 | 188,654 | 328,640 | 2.58 | 32 |
+| stat_same | step 1+2, cache off (heap.pcpu=0) | 132,986 | 182,109 | 301,490 | 2.27 | 12 |
+| mmap_touch | base (original) | 39,146 | 38,378 | 35,473 | 0.91 | 6 |
+| mmap_touch | step 1 | 39,930 | 39,650 | 35,171 | 0.88 | 7 |
+| mmap_touch | step 1+2 | 39,895 | 39,673 | 33,989 | 0.85 | 10 |
+| mmap_touch | step 1+2, cache off (heap.pcpu=0) | 39,427 | 38,994 | 34,150 | 0.87 | 10 |
+| getpid | base (original) | 688,570 | 468,873 | 419,740 | 0.61 | 13 |
+| getpid | step 1 | 715,127 | 465,203 | 412,689 | 0.58 | 10 |
+| getpid | step 1+2 | 709,728 | 469,448 | 408,456 | 0.58 | 7 |
+| getpid | step 1+2, cache off (heap.pcpu=0) | 708,747 | 472,907 | 403,769 | 0.57 | 8 |
+
+Run B (base, step 1+2, all), same method:
+| op | tree | N=1 | N=2 | N=4 | x4 | spread% (max of N) |
+|---|---|---|---|---|---|---|
+| open_sep | base (original, run B) | 53,887 | 61,704 | 63,890 | 1.19 | 5 |
+| open_sep | step 1+2 (run B) | 78,525 | 118,198 | 166,096 | 2.12 | 14 |
+| open_sep | steps 1+2+3 | 82,161 | 124,795 | 177,932 | 2.17 | 24 |
+| stat_sep | base (original, run B) | 74,364 | 76,970 | 84,174 | 1.13 | 6 |
+| stat_sep | step 1+2 (run B) | 134,642 | 191,006 | 335,209 | 2.49 | 33 |
+| stat_sep | steps 1+2+3 | 144,675 | 215,843 | 336,880 | 2.33 | 25 |
+| rw_sep | base (original, run B) | 110,876 | 152,912 | 182,929 | 1.65 | 17 |
+| rw_sep | step 1+2 (run B) | 110,528 | 178,826 | 179,655 | 1.63 | 23 |
+| rw_sep | steps 1+2+3 | 122,218 | 186,717 | 181,059 | 1.48 | 16 |
+| pipe_self | base (original, run B) | 102,327 | 147,211 | 199,367 | 1.95 | 20 |
+| pipe_self | step 1+2 (run B) | 105,517 | 165,439 | 200,055 | 1.90 | 13 |
+| pipe_self | steps 1+2+3 | 120,575 | 195,291 | 197,232 | 1.64 | 7 |
+| pipe_pp | base (original, run B) | 27,698 | 24,471 | 72,146 | 2.60 | 10 |
+| pipe_pp | step 1+2 (run B) | 28,356 | 25,720 | 83,679 | 2.95 | 5 |
+| pipe_pp | steps 1+2+3 | 27,623 | 25,674 | 84,422 | 3.06 | 8 |
+| sock_pp | base (original, run B) | 10,943 | 18,784 | 60,242 | 5.51 | 12 |
+| sock_pp | step 1+2 (run B) | 11,521 | 19,244 | 64,250 | 5.58 | 10 |
+| sock_pp | steps 1+2+3 | 12,537 | 19,365 | 65,160 | 5.20 | 6 |
+| futex_pp | base (original, run B) | 28,545 | 44,299 | 70,986 | 2.49 | 8 |
+| futex_pp | step 1+2 (run B) | 28,110 | 44,088 | 77,784 | 2.77 | 15 |
+| futex_pp | steps 1+2+3 | 27,253 | 43,135 | 78,634 | 2.89 | 15 |
+| mmap | base (original, run B) | 133,703 | 139,819 | 155,009 | 1.16 | 64 |
+| mmap | step 1+2 (run B) | 127,990 | 140,808 | 158,550 | 1.24 | 16 |
+| mmap | steps 1+2+3 | 123,412 | 146,911 | 137,494 | 1.11 | 14 |
+| thread_cs | base (original, run B) | 3,368 | 3,857 | 4,638 | 1.38 | 3 |
+| thread_cs | step 1+2 (run B) | 3,482 | 3,978 | 4,655 | 1.34 | 5 |
+| thread_cs | steps 1+2+3 | 3,397 | 3,883 | 4,564 | 1.34 | 6 |
+| fork | base (original, run B) | 3,400 | 3,873 | 3,986 | 1.17 | 12 |
+| fork | step 1+2 (run B) | 3,186 | 4,079 | 4,355 | 1.37 | 6 |
+| fork | steps 1+2+3 | 3,140 | 4,020 | 4,285 | 1.36 | 6 |
+
+Control `-smp 1` (time slicing: speedup must stay 1.00; N=1 ops/s shows the single-vCPU cost), run A and run B:
+| op | tree | N=1 | N=2 | N=4 | x4 | spread% (max of N) |
+|---|---|---|---|---|---|---|
+| open_sep | base (original) | 56,924 | 55,626 | 56,004 | 0.98 | 8 |
+| open_sep | step 1 | 81,659 | 80,222 | 80,903 | 0.99 | 7 |
+| open_sep | step 1+2 | 82,853 | 82,757 | 82,599 | 1.00 | 3 |
+| open_sep | step 1+2, cache off (heap.pcpu=0) | 74,803 | 74,800 | 74,600 | 1.00 | 1 |
+| open_same | base (original) | 52,052 | 54,092 | 56,132 | 1.08 | 2 |
+| open_same | step 1 | 77,150 | 79,066 | 80,839 | 1.05 | 3 |
+| open_same | step 1+2 | 82,105 | 81,285 | 81,691 | 0.99 | 3 |
+| open_same | step 1+2, cache off (heap.pcpu=0) | 73,980 | 74,080 | 73,852 | 1.00 | 2 |
+| stat_sep | base (original) | 77,013 | 78,139 | 79,120 | 1.03 | 3 |
+| stat_sep | step 1 | 143,805 | 144,246 | 143,786 | 1.00 | 2 |
+| stat_sep | step 1+2 | 141,587 | 142,329 | 142,095 | 1.00 | 4 |
+| stat_sep | step 1+2, cache off (heap.pcpu=0) | 143,342 | 144,011 | 142,556 | 0.99 | 2 |
+| stat_same | base (original) | 75,575 | 77,119 | 77,599 | 1.03 | 3 |
+| stat_same | step 1 | 141,409 | 141,523 | 141,158 | 1.00 | 3 |
+| stat_same | step 1+2 | 140,284 | 139,894 | 138,952 | 0.99 | 4 |
+| stat_same | step 1+2, cache off (heap.pcpu=0) | 139,638 | 139,444 | 140,730 | 1.01 | 3 |
+
+| op | tree | N=1 | N=2 | N=4 | x4 | spread% (max of N) |
+|---|---|---|---|---|---|---|
+| open_sep | base (original, run B) | 57,024 | 56,836 | 55,526 | 0.97 | 5 |
+| open_sep | step 1+2 (run B) | 82,627 | 82,930 | 82,496 | 1.00 | 4 |
+| open_sep | steps 1+2+3 | 87,662 | 87,327 | 87,288 | 1.00 | 2 |
+| stat_sep | base (original, run B) | 72,599 | 75,206 | 77,430 | 1.07 | 4 |
+| stat_sep | step 1+2 (run B) | 140,899 | 141,307 | 142,656 | 1.01 | 6 |
+| stat_sep | steps 1+2+3 | 157,179 | 156,882 | 155,481 | 0.99 | 3 |
+| rw_sep | base (original, run B) | 116,088 | 116,574 | 116,554 | 1.00 | 3 |
+| rw_sep | step 1+2 (run B) | 115,342 | 115,930 | 115,589 | 1.00 | 4 |
+| rw_sep | steps 1+2+3 | 127,709 | 130,030 | 130,097 | 1.02 | 3 |
+| pipe_self | base (original, run B) | 109,465 | 110,148 | 111,150 | 1.02 | 5 |
+| pipe_self | step 1+2 (run B) | 109,042 | 108,196 | 108,686 | 1.00 | 4 |
+| pipe_self | steps 1+2+3 | 131,222 | 131,428 | 131,561 | 1.00 | 3 |
+| pipe_pp | base (original, run B) | 37,536 | 37,656 | 37,657 | 1.00 | 3 |
+| pipe_pp | step 1+2 (run B) | 37,109 | 37,111 | 37,220 | 1.00 | 3 |
+| pipe_pp | steps 1+2+3 | 41,510 | 41,477 | 41,248 | 0.99 | 2 |
+| sock_pp | base (original, run B) | 31,289 | 31,445 | 31,323 | 1.00 | 3 |
+| sock_pp | step 1+2 (run B) | 30,903 | 30,959 | 30,944 | 1.00 | 5 |
+| sock_pp | steps 1+2+3 | 32,543 | 32,644 | 32,520 | 1.00 | 2 |
+| futex_pp | base (original, run B) | 40,867 | 41,600 | 40,694 | 1.00 | 5 |
+| futex_pp | step 1+2 (run B) | 41,921 | 42,020 | 41,166 | 0.98 | 6 |
+| futex_pp | steps 1+2+3 | 42,541 | 42,409 | 41,580 | 0.98 | 2 |
+| mmap | base (original, run B) | 138,649 | 126,291 | 116,642 | 0.84 | 1 |
+| mmap | step 1+2 (run B) | 134,710 | 122,691 | 114,249 | 0.85 | 3 |
+| mmap | steps 1+2+3 | 126,827 | 114,118 | 97,643 | 0.77 | 3 |
+| thread_cs | base (original, run B) | 8,383 | 8,369 | 8,058 | 0.96 | 13 |
+| thread_cs | step 1+2 (run B) | 8,441 | 8,071 | 7,870 | 0.93 | 11 |
+| thread_cs | steps 1+2+3 | 8,521 | 7,964 | 7,649 | 0.90 | 4 |
+| fork | base (original, run B) | 4,568 | 4,491 | 4,407 | 0.96 | 4 |
+| fork | step 1+2 (run B) | 4,295 | 4,247 | 4,101 | 0.95 | 2 |
+| fork | steps 1+2+3 | 4,332 | 4,264 | 4,099 | 0.95 | 5 |
+
+### How to read it (honestly)
+* **open and stat**: the plan's prediction came true.  Step 1 alone (14 -> 3 allocations per open, 11 -> 0 per stat) lifts N=4 from 64k to 155k open/s (x2.4) and from 82k to 293k stat/s (x3.6), and x4 from 1.19/1.11 to 2.04/2.28;
+  at N=1 on `-smp 1` open is 1.4x and stat 1.9x faster (fewer instructions).  Step 2 adds on top 7-16% at N=4 (open 169k vs 151k with the cache off, stat 326k vs 303k) and 11% at N=1 on smp1 for open: that is the size of the
+  spread of those cells (8-17%), so it is "probably real, small", not proven by itself; what is certain is that it removes the heap lock from these paths (28 -> 0 acquisitions per open) at no instruction cost.
+* **The QEMU ceiling now hides the rest.**  The earlier analysis measured a constant ~350-390k guest exceptions/s for the whole machine: open N=4 = 170-178k x 2 syscalls = 340-356k/s and stat N=4 = 326-337k x 1 = 326-337k/s are AT that ceiling,
+  so the ratios above are lower bounds of the kernel improvement and "x4 = 2.2-2.5" is the emulator's limit, not the kernel's.  Whether the kernel would scale further (and what the cache buys on real hardware, where the global lock and its cache line
+  are the dominant cost) cannot be shown here.  Exception-only ops (getpid, rw, pipe/sock/futex ping-pong) show no kernel scaling and none was claimed: their changes between rows are noise or single-core cost
+  (rw_sep +10%, pipe_self +18% and pipe_pp +10% at N=1 for the final image come from the stack bounce buffer and the lock-free wake path; pipe_self N=2/N=4 stay at the ceiling).
+* **mmap (and mmap_touch, thread_cs, fork)**: threads of one process still serialise on `Mm.inner` (mmap_touch x4 0.85-0.91 as before; thread_cs/fork x4 1.2-1.4 unchanged within noise: fork +0-9% from fewer heap lock acquisitions).
+  One regression was found and fixed: in run B (image s3) `mmap` was 8% slower than base at N=1 on smp1 and 16% at N=4 although its instruction count differed by only +1.8%.
+  Bisecting showed the cause: the WaitQueue count field changed `Process`'s size and moved hot fields across cache-line/soft-TLB-sensitive boundaries; after TLBI QEMU's soft TLB makes layout visible.
+  `#[repr(align(128))]` on `Process` (task.rs, commented) fixed it: in run C (final image) mmap is 1.01-1.02x of base.  Fork N=1 wall clock was 6% (smp1) / 12% (smp4) faster in run C with unchanged instruction count; I did not explain that and treat it as layout luck, not a gain.
+  Run B's 'all' image is s3 (before the alignment and the counter tweak); the final image is s5/s6 (84 user cases, 3838 checks, all pass).
+* **Boot time**: no regression (above).  **Memory**: at most ~100 KiB per CPU can sit in the caches, returned after two idle ticks; the heap region list is mirrored in 64 pairs (1 KiB).
+
+### Opinion on the high-risk items (not attempted)
+* Narrowing `Mm.inner` (plan 3): worth doing next for multi-threaded programs: after this round it is the only lock that still shows as a scalability wall in the m38 thread tests (mmap_touch x4 < 1, fork/thread_cs x4 ~1.3), and `Mm::zap` holds IRQs off across a TLB broadcast.
+  Needs the stale-translation ordering care of plan item 3 and the W^X/m31 tests.
+* Per-CPU run queues (plan 5): not worth it yet.  SCHED showed only 2-4% waiting at 4 vCPUs, ping-pong ops sit at the emulator ceiling, and the risk (lost wake-ups, `oncpu` hand-off) is high.  Revisit with real >= 8 core hardware or a ceiling-free emulator.
+* Next cheap step if the heap lock still matters on hardware: cache the medium classes (<= 4 KiB, 12 classes) the same way (fork keeps 16 acquisitions per call because its task/mm blocks are > 512 B).
+
+### Remaining risks
+* `build.rs` text-transforms heap.rs (fails loudly if the attribute moves); the x86 kernel is untouched but a future change of heap.rs that adds a second allocator-related item would need the script updated.
+* The per-CPU stacks are only safe because every access runs with IRQs masked on the owning CPU (documented in `mm/shared/mod.rs`); a new NMI-like context (FIQ) that allocates would break it.
+* `WaitQueue`'s fast path relies on every waker changing its state BEFORE calling `wake_*` (already required by the old code) and on the fence pair described in `sched.rs`; m39's poll/epoll ping-pong exercises it (2500 rounds x 4 pairs) but a lost wake-up needs a very narrow window.
+* `Inode.mounted` keeps the dead target inode's allocation alive (Weak) until umount.

@@ -3948,7 +3948,7 @@ fn main() {
     if args.len() >= 2 && args[1].starts_with("kern-") {
         kern_child(&args[1]);
     }
-    if args.len() >= 2 && !matches!(args[1].as_str(), "m1" | "m2" | "m3" | "m4" | "m5" | "m6" | "m7" | "m8" | "m9" | "m10" | "m11" | "m12" | "m13" | "m20" | "m21" | "m22" | "m23" | "m24" | "m25" | "m26" | "m32" | "m34" | "m35" | "m36" | "m30" | "m30b" | "m31" | "m33" | "m37" | "all" | "stress") {
+    if args.len() >= 2 && !matches!(args[1].as_str(), "m1" | "m2" | "m3" | "m4" | "m5" | "m6" | "m7" | "m8" | "m9" | "m10" | "m11" | "m12" | "m13" | "m20" | "m21" | "m22" | "m23" | "m24" | "m25" | "m26" | "m32" | "m34" | "m35" | "m36" | "m30" | "m30b" | "m31" | "m33" | "m37" | "m38" | "m39" | "all" | "stress") {
         child_main(&args[1]);
     }
     let which = args.get(1).map(|s| s.as_str()).unwrap_or("all");
@@ -4025,6 +4025,12 @@ fn main() {
     if which == "m30" {
         m30(); // network DoS hardening: needs the L2 peer of tools/arm64-netdos-host.py (ktest_netdos.rs)
     }
+    if which == "m39" {
+        m39(); // per-CPU kernel heap cache and path resolution (utest/ktest_heap.rs); not part of `all`
+    }
+    if which == "m38" {
+        m38(&args[2..]); // multi-thread scalability micro-benchmarks (utest/ktest_scale.rs); not part of `all`
+    }
     if which == "m30b" {
         m30b(); // throughput / latency numbers over QEMU user networking (ktest_netdos.rs)
     }
@@ -4061,3 +4067,5 @@ include!("ktest_drvperm.rs");
 include!("ktest_hard2.rs");
 include!("ktest_spec.rs");
 include!("ktest_kaslr.rs");
+include!("ktest_scale.rs");
+include!("ktest_heap.rs");

@@ -193,11 +193,16 @@ impl Task {
 }
 
 pub struct FsState {
-    pub cwd: String,
-    pub root: String,
+    /// Shared strings: reading them (every path lookup does) is a reference count, not a heap copy.
+    pub cwd: Arc<str>,
+    pub root: Arc<str>,
     pub umask: u32,
 }
 
+/// Cache-line aligned: the hot per-process locks and counters (`mm`, `files`, `fs`, ...) must not straddle a line or a page boundary.  When
+/// `WaitQueue` grew by one word the fields moved, and `mmap`+`munmap` (a TLB invalidation per call: every extra page touched afterwards is a
+/// soft-TLB refill in QEMU) got 8-16% slower with threads on one CPU; aligning the struct made it go away (docs/lock-scaling/SCALING.md).
+#[repr(align(128))]
 pub struct Process {
     pub pid: u32,
     pub ppid: AtomicU32,
@@ -300,7 +305,7 @@ impl Process {
             ctty: AtomicU32::new(1),
             mm: Spinlock::new(mm),
             files: Spinlock::new(files),
-            fs: Spinlock::new(Arc::new(Spinlock::new(FsState { cwd: String::from("/"), root: String::from("/"), umask: 0o022 }))),
+            fs: Spinlock::new(Arc::new(Spinlock::new(FsState { cwd: Arc::from("/"), root: Arc::from("/"), umask: 0o022 }))),
             sighand: Spinlock::new(Arc::new(SigHand::new())),
             sig_pending: AtomicU64::new(0),
             sig_info: Spinlock::new(Vec::new()),
@@ -347,6 +352,14 @@ impl Process {
 
     pub fn fs(&self) -> Arc<Spinlock<FsState>> {
         self.fs.lock().clone()
+    }
+
+    /// Run `f` on the fs state (cwd, root, umask) without cloning the `Arc` (lock order: `Process.fs` then the state; nothing
+    /// takes them the other way round).
+    pub fn with_fs<R>(&self, f: impl FnOnce(&mut FsState) -> R) -> R {
+        let outer = self.fs.lock();
+        let mut g = outer.lock();
+        f(&mut g)
     }
 
     pub fn sighand(&self) -> Arc<SigHand> {

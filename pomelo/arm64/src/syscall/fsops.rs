@@ -26,33 +26,47 @@ fn getfile(fd: u64) -> Result<Arc<File>, Errno> {
     files().get(fd as i32 as i64)
 }
 
-fn cwd() -> String {
-    sched::cur().proc.fs().lock().cwd.clone()
+fn cwd() -> Arc<str> {
+    sched::cur().proc.with_fs(|g| g.cwd.clone())
 }
 
 fn umask() -> u32 {
-    sched::cur().proc.fs().lock().umask
+    sched::cur().proc.with_fs(|g| g.umask)
 }
 
 fn nofile_limit() -> usize {
     sched::cur().proc.rlimits.lock()[7].0.min(1 << 16) as usize
 }
 
-/// The directory a relative path is resolved against.
-fn base_of(dirfd: u64) -> Result<String, Errno> {
-    let d = dirfd as i32 as i64;
-    if d == AT_FDCWD {
-        return Ok(cwd());
-    }
-    let f = files().get(d)?;
-    Ok(f.path.clone())
+/// The directory a relative path is resolved against (the cwd string is shared, an open directory is borrowed: no copy).
+enum Base {
+    Cwd(Arc<str>),
+    File(Arc<File>),
 }
 
-fn path_arg(p: u64) -> Result<String, Errno> {
+impl core::ops::Deref for Base {
+    type Target = str;
+    fn deref(&self) -> &str {
+        match self {
+            Base::Cwd(s) => s,
+            Base::File(f) => &f.path,
+        }
+    }
+}
+
+fn base_of(dirfd: u64) -> Result<Base, Errno> {
+    let d = dirfd as i32 as i64;
+    if d == AT_FDCWD {
+        return Ok(Base::Cwd(cwd()));
+    }
+    Ok(Base::File(files().get(d)?))
+}
+
+fn path_arg(p: u64) -> Result<SStr, Errno> {
     if p == 0 {
         return Err(EFAULT);
     }
-    read_cstr(p)
+    read_cstr_small(p)
 }
 
 pub fn getcwd(buf: u64, size: u64) -> SysResult {
@@ -384,9 +398,9 @@ pub fn mount(a: &[u64; 6]) -> SysResult {
 fn mount_do(a: &[u64; 6]) -> SysResult {
     use crate::mntflags as mf;
     let flags = a[3] as u32;
-    let source = if a[0] != 0 { path_arg(a[0])? } else { String::new() };
+    let source = if a[0] != 0 { path_arg(a[0])? } else { SStr::new() };
     let target = path_arg(a[1])?;
-    let fstype = if a[2] != 0 { path_arg(a[2])? } else { String::new() };
+    let fstype = if a[2] != 0 { path_arg(a[2])? } else { SStr::new() };
     let t = resolve(&cwd(), &target, true)?;
     if flags & mf::MS_REMOUNT != 0 {
         // change the flags of an existing mount; the root file system (initramfs) has none to change
@@ -396,7 +410,7 @@ fn mount_do(a: &[u64; 6]) -> SysResult {
         mf::remount(&t.path, flags)?;
         return Ok(0);
     }
-    match fstype.as_str() {
+    match &*fstype {
         "ext2" | "ext3" | "ext4" => {
             let want_rw = a[3] & 1 == 0;
             let (root, rw) = if let Some(label) = source.strip_prefix("LABEL=") {
@@ -417,7 +431,7 @@ fn mount_do(a: &[u64; 6]) -> SysResult {
             Ok(0)
         }
         ft if ft == "fuse" || ft.starts_with("fuse.") => {
-            let data = if a[4] != 0 { path_arg(a[4])? } else { String::new() };
+            let data = if a[4] != 0 { path_arg(a[4])? } else { SStr::new() };
             let fd = fs::fuse::parse_fd(&data).ok_or(EINVAL)?;
             let f = getfile(fd)?;
             let rw = a[3] & 1 == 0;
@@ -437,7 +451,7 @@ pub fn chroot(path: u64) -> SysResult {
     if !r.inode.is_dir() {
         return Err(ENOTDIR);
     }
-    sched::cur().proc.fs().lock().root = r.path;
+    sched::cur().proc.with_fs(|g| g.root = Arc::from(r.path.as_str()));
     Ok(0)
 }
 
@@ -531,11 +545,11 @@ pub fn chmod_chown(nr: u64, a: &[u64; 6]) -> SysResult {
             // the descriptor's own inode: the name may be gone (shm_open + shm_unlink + fchmod, wlroots/libwayland)
             match f.ops.as_any().downcast_ref::<InodeFile>() {
                 Some(i) => i.inode.clone(),
-                None => resolve("/", &crate::fs::user_path(&f.path), true)?.inode,
+                None => resolve_inode("/", &crate::fs::user_path(&f.path), true)?,
             }
         }
-        53 => resolve(&base_of(a[0])?, &path_arg(a[1])?, true)?.inode,
-        _ => resolve(&base_of(a[0])?, &path_arg(a[1])?, a[4] & 0x100 == 0)?.inode,
+        53 => resolve_inode(&base_of(a[0])?, &path_arg(a[1])?, true)?,
+        _ => resolve_inode(&base_of(a[0])?, &path_arg(a[1])?, a[4] & 0x100 == 0)?,
     };
     let r = match nr {
         52 => change_inode(&inode, Some(a[1] as u32), None, None),
@@ -551,7 +565,7 @@ pub fn statfs(path_or_fd: u64, buf: u64, by_fd: bool) -> SysResult {
     if by_fd {
         getfile(path_or_fd)?;
     } else {
-        resolve(&cwd(), &path_arg(path_or_fd)?, true)?;
+        resolve_inode(&cwd(), &path_arg(path_or_fd)?, true)?;
     }
     let (free, total) = crate::mm::phys::stats();
     let mut b = [0u8; 120];
@@ -621,16 +635,16 @@ pub fn fallocate(fd: u64, mode: u64, off: u64, len: u64) -> SysResult {
 }
 
 pub fn faccessat(dirfd: u64, path: u64, mode: u64, flags: u64) -> SysResult {
-    let r = resolve(&base_of(dirfd)?, &path_arg(path)?, flags & AT_SYMLINK_NOFOLLOW == 0)?;
+    let inode = resolve_inode(&base_of(dirfd)?, &path_arg(path)?, flags & AT_SYMLINK_NOFOLLOW == 0)?;
     if mode & !7 != 0 {
         return Err(EINVAL);
     }
-    if mode & 2 != 0 && r.inode.read_only() && !matches!(r.inode.kind, Kind::Char(_)) {
+    if mode & 2 != 0 && inode.read_only() && !matches!(inode.kind, Kind::Char(_)) {
         return Err(EROFS);
     }
     // real ids (AT_EACCESS = 0x200 asks for the effective ones); F_OK needs only the path walk
     if mode != 0 {
-        crate::cred::access_real(&r.inode, mode as u32, flags & 0x200 != 0)?;
+        crate::cred::access_real(&inode, mode as u32, flags & 0x200 != 0)?;
     }
     Ok(0)
 }
@@ -642,7 +656,7 @@ pub fn utimensat(dirfd: u64, path: u64, _times: u64, flags: u64) -> SysResult {
         getfile(dirfd)?;
         return Ok(0);
     }
-    resolve(&base_of(dirfd)?, &path_arg(path)?, flags & 0x100 == 0)?;
+    resolve_inode(&base_of(dirfd)?, &path_arg(path)?, flags & 0x100 == 0)?;
     Ok(0)
 }
 
@@ -651,7 +665,7 @@ pub fn chdir(path: u64) -> SysResult {
     if !r.inode.is_dir() {
         return Err(ENOTDIR);
     }
-    sched::cur().proc.fs().lock().cwd = r.path;
+    sched::cur().proc.with_fs(|g| g.cwd = Arc::from(r.path.as_str()));
     Ok(0)
 }
 
@@ -661,7 +675,7 @@ pub fn fchdir(fd: u64) -> SysResult {
     if !r.inode.is_dir() {
         return Err(ENOTDIR);
     }
-    sched::cur().proc.fs().lock().cwd = r.path;
+    sched::cur().proc.with_fs(|g| g.cwd = Arc::from(r.path.as_str()));
     Ok(0)
 }
 
@@ -733,6 +747,35 @@ pub fn lseek(fd: u64, off: u64, whence: u64) -> SysResult {
 
 const IO_CHUNK: usize = 1 << 20;
 
+/// Kernel-side bounce buffer of read/write/pread/pwrite: zeroed, on the stack up to `IO_SMALL` bytes (the usual small I/O needs no heap
+/// allocation), a zeroed `Vec` above.  Dereferences to the `len` requested bytes; callers wipe it exactly as they wiped the Vec.
+const IO_SMALL: usize = 256;
+
+struct IoBuf {
+    small: [u8; IO_SMALL],
+    big: Vec<u8>,
+    len: usize,
+}
+
+impl IoBuf {
+    fn new(len: usize) -> IoBuf {
+        IoBuf { small: [0; IO_SMALL], big: if len > IO_SMALL { alloc::vec![0u8; len] } else { Vec::new() }, len }
+    }
+}
+
+impl core::ops::Deref for IoBuf {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        if self.len > IO_SMALL { &self.big } else { &self.small[..self.len] }
+    }
+}
+
+impl core::ops::DerefMut for IoBuf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        if self.len > IO_SMALL { &mut self.big } else { &mut self.small[..self.len] }
+    }
+}
+
 pub fn read(fd: u64, buf: u64, count: u64) -> SysResult {
     let f = getfile(fd)?;
     if count == 0 {
@@ -742,7 +785,7 @@ pub fn read(fd: u64, buf: u64, count: u64) -> SysResult {
         return Err(EINVAL);
     }
     let mut total = 0u64;
-    let mut tmp = alloc::vec![0u8; (count as usize).min(IO_CHUNK)];
+    let mut tmp = IoBuf::new((count as usize).min(IO_CHUNK));
     while total < count {
         let want = ((count - total) as usize).min(IO_CHUNK);
         let n = match f.read(&mut tmp[..want]) {
@@ -770,7 +813,7 @@ pub fn write(fd: u64, buf: u64, count: u64) -> SysResult {
         return Err(EINVAL);
     }
     let mut total = 0u64;
-    let mut tmp = alloc::vec![0u8; (count as usize).min(IO_CHUNK)];
+    let mut tmp = IoBuf::new((count as usize).min(IO_CHUNK));
     if count == 0 {
         return f.write(&[]).map(|n| n as u64);
     }
@@ -895,7 +938,7 @@ pub fn pread64(fd: u64, buf: u64, count: u64, off: u64) -> SysResult {
     if off > i64::MAX as u64 {
         return Err(EINVAL);
     }
-    let mut tmp = alloc::vec![0u8; (count as usize).min(IO_CHUNK)];
+    let mut tmp = IoBuf::new((count as usize).min(IO_CHUNK));
     let n = f.pread(&mut tmp, off)?;
     copy_to_user(buf, &tmp[..n])?;
     Ok(n as u64)
@@ -906,7 +949,7 @@ pub fn pwrite64(fd: u64, buf: u64, count: u64, off: u64) -> SysResult {
     if off > i64::MAX as u64 {
         return Err(EINVAL);
     }
-    let mut tmp = alloc::vec![0u8; (count as usize).min(IO_CHUNK)];
+    let mut tmp = IoBuf::new((count as usize).min(IO_CHUNK));
     copy_from_user(buf, &mut tmp)?;
     let r = f.pwrite(&tmp, off);
     if f.wipes_write_buf() {
@@ -946,18 +989,15 @@ pub fn sendfile(a: &[u64; 6]) -> SysResult {
 
 pub fn readlinkat(dirfd: u64, path: u64, buf: u64, size: u64) -> SysResult {
     let p = path_arg(path)?;
-    let r = resolve(&base_of(dirfd)?, &p, false)?;
-    let target = match &r.inode.kind {
-        Kind::Symlink(t) => t.clone(),
-        _ => return Err(EINVAL),
-    };
+    let inode = resolve_inode(&base_of(dirfd)?, &p, false)?;
+    let Kind::Symlink(target) = &inode.kind else { return Err(EINVAL) };
     let n = target.len().min(size as usize);
     copy_to_user(buf, &target.as_bytes()[..n])?;
     Ok(n as u64)
 }
 
 fn stat_of(dirfd: u64, path: u64, flags: u64) -> Result<Stat, Errno> {
-    let p = if path != 0 { path_arg(path)? } else { String::new() };
+    let p = if path != 0 { path_arg(path)? } else { SStr::new() };
     if p.is_empty() {
         if flags & AT_EMPTY_PATH == 0 {
             return Err(ENOENT);
@@ -965,8 +1005,8 @@ fn stat_of(dirfd: u64, path: u64, flags: u64) -> Result<Stat, Errno> {
         let f = getfile(dirfd)?;
         return Ok(f.ops.stat(&f));
     }
-    let r = resolve(&base_of(dirfd)?, &p, flags & AT_SYMLINK_NOFOLLOW == 0)?;
-    Ok(inode_stat(&r.inode))
+    let inode = resolve_inode(&base_of(dirfd)?, &p, flags & AT_SYMLINK_NOFOLLOW == 0)?;
+    Ok(inode_stat(&inode))
 }
 
 pub fn newfstatat(dirfd: u64, path: u64, buf: u64, flags: u64) -> SysResult {

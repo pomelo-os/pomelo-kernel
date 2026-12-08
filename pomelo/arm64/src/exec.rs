@@ -178,7 +178,7 @@ fn load_elf(mm: &Arc<Mm>, inode: &Arc<fs::Inode>, path: &str, bias_hint: u64, is
 pub fn execve(frame: &mut TrapFrame, path: &str, argv: &[String], envp: &[String]) -> Result<(), Errno> {
     let me = sched::current();
     let proc = me.proc.clone();
-    let cwd = proc.fs().lock().cwd.clone();
+    let cwd = proc.with_fs(|g| g.cwd.clone());
     // Scripts: up to 4 levels of `#!`.
     let mut path = String::from(path);
     let mut args: Vec<String> = argv.to_vec();

@@ -167,6 +167,9 @@ fn priv_child(arg: &str) -> ! {
         "p-audit" => c_audit(),
         "p-seccomp" => c_seccomp(),
         "p-bench" => c_bench(),
+        "p-heapcnt" => c_heapcnt(),
+        "p-walkdiff" => c_walkdiff(),
+        "p-nop" => std::process::exit(0),
         "p-spin" => c_spin(),
         _ => std::process::exit(99),
     }

@@ -39,6 +39,7 @@ impl DynDir for ProcRoot {
             "cpuinfo" => genf(cpuinfo),
             "idregs" => genf(idregs),
 "meminfo" => genf(meminfo),
+            "heapstat" => genf(crate::hardening::heapstat),
             "hardening" => crate::hardening::proc_node(),
             "kstack_test" if crate::mm::kstack::test_hook() => crate::mm::kstack::proc_node(),
             "stat" => genf(stat),
@@ -79,7 +80,7 @@ impl DynDir for ProcRoot {
     }
 
     fn list(&self) -> Vec<(String, u32)> {
-        let mut v: Vec<(String, u32)> = ["self", "cpuinfo", "idregs", "meminfo", "stat", "uptime", "version", "loadavg", "mounts", "filesystems", "cmdline", "kmsg", "audit", "hardening", "bluetooth", "i2c", "touch", "sd", "emmc", "sys", "net"]
+        let mut v: Vec<(String, u32)> = ["self", "cpuinfo", "idregs", "meminfo", "heapstat", "stat", "uptime", "version", "loadavg", "mounts", "filesystems", "cmdline", "kmsg", "audit", "hardening", "bluetooth", "i2c", "touch", "sd", "emmc", "sys", "net"]
             .iter()
             .map(|n| (String::from(*n), 0))
             .collect();
@@ -211,7 +212,7 @@ impl DynDir for PidDir {
                 }
                 s
             } }), &p0),
-            "cwd" => Inode::new_symlink(&p.fs().lock().cwd),
+            "cwd" => Inode::new_symlink(&p.with_fs(|g| g.cwd.clone())),
             "exe" => Inode::new_symlink(&{ let e = p.exe.lock().clone(); if e.is_empty() { String::from_utf8_lossy(p.cmdline.lock().split(|&c| c == 0).next().unwrap_or(b"")).into_owned() } else { e } }),
             "oom_score_adj" | "oom_adj" | "oom_score" => {
                 // accepted and ignored (there is no OOM killer): a scratch file the caller may write
@@ -407,7 +408,7 @@ fn stat() -> String {
     for i in 0..n {
         s.push_str(&format!("cpu{i} {} 0 {} {} 0 0 0 0 0 0\n", u / n, sy / n, idle / n));
     }
-    s.push_str(&format!("ctxt {}\nbtime {}\nprocesses {}\nprocs_running 1\nprocs_blocked 0\n", sched::SWITCHES.load(Ordering::Relaxed), crate::time::realtime_secs() - sched::now_ns() / 1_000_000_000, task::process_count()));
+    s.push_str(&format!("ctxt {}\nbtime {}\nprocesses {}\nprocs_running 1\nprocs_blocked 0\n", sched::switches(), crate::time::realtime_secs() - sched::now_ns() / 1_000_000_000, task::process_count()));
     s
 }
 

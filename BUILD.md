@@ -55,7 +55,7 @@ tar --zstd -xf pomelo-src-build-x86-arm64-2026-12-07.tar.zst && cd pomelo-src
 Env: CARGO_TARGET_DIR (build-all.sh puts $CARGO_TARGET_DIR/x86 and /arm64), JOBS. Offline: `cargo build --release --offline`.
 x86 ~2 min, 1-3 GB target; arm64 ~25 s, ~100 MB. Everything the arm64 build needs besides the sources: rustc+cargo+target aarch64-unknown-none-softfloat, python3 (mkimage). That is all:
 the arm64 kernel has no crates.io dependency (pomelo/arm64/Cargo.lock lists only pomelo-arm64; `cargo vendor` yields nothing, so no arm64 vendor dir), no include_bytes!/include_str! of a prebuilt blob
-(only src/boot.S), no build.rs. Initramfs, device tree and Pi firmware are supplied at boot time.
+(only src/boot.S). One small build script, pomelo/arm64/build.rs (plain Rust, no dependencies), derives the kernel heap from pomelo/src/mm/heap.rs WITHOUT editing that file (it drops the `#[global_allocator]` line so that the arm64 per-CPU heap cache can be the crate's allocator, and appends src/mm/shared/heap_hooks.inc); it is compiled for the HOST, so a host C linker (`cc`) is needed in addition to rust-lld (any machine that builds the host tests has one). Initramfs, device tree and Pi firmware are supplied at boot time.
 Reproducibility: the arm64 Image built here is byte-identical to the one built in the original tree from the same sources (sha256 in README-combined). The x86 ELF embeds absolute paths: compare `size` instead.
 
 ## Tests (QEMU only) / 測試

@@ -4,13 +4,13 @@
 #   ./build-arm64.sh --package  also out/arm64/{Image.sha256,size.txt,kernel8.img (= Image, the Raspberry Pi file name),pomelo-arm64.elf}
 # Env: CARGO_TARGET_DIR (default pomelo/arm64/target)  JOBS (cargo -j)
 # The kernel has NO crates.io dependencies and embeds NO prebuilt blob (no include_bytes!): the initramfs, device tree and
-# Pi firmware are given at boot time.  It does include two x86 kernel files by path: pomelo/src/errno.rs, pomelo/src/mm/heap.rs.
+# Pi firmware are given at boot time.  pomelo/arm64/build.rs (host program, needs a host `cc`) derives the heap module from pomelo/src/mm/heap.rs.  It does include two x86 kernel files by path: pomelo/src/errno.rs, pomelo/src/mm/heap.rs.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 PACKAGE=0; [ "${1:-}" = "--package" ] && PACKAGE=1
 fail() { echo "build-arm64: $*" >&2; exit 1; }
 T=aarch64-unknown-none-softfloat
-for t in rustc cargo sha256sum size python3; do command -v $t >/dev/null || fail "missing tool: $t"; done
+for t in rustc cargo sha256sum size python3 cc; do command -v $t >/dev/null || fail "missing tool: $t"; done
 cat "$HERE/SNAPSHOT" 2>/dev/null | sed -n 1p
 rustc -vV | sed -n '1,2p;/^release/p'
 rustc --print target-list | grep -qx $T || fail "rustc knows no $T"

@@ -35,7 +35,12 @@ pub struct PerCpu {
     prev: UnsafeCell<Option<Arc<Task>>>,
     pub need_resched: AtomicBool,
     pub idle_now: AtomicBool,
+    /// Consecutive ticks seen while idle (the heap cache is flushed at the second).
+    pub idle_ticks: core::sync::atomic::AtomicU32,
     pub started: AtomicBool,
+    /// Statistics kept per CPU (one cache line per CPU instead of one global line bounced by every system call / switch); summed when read.
+    pub syscalls: AtomicU64,
+    pub switches: AtomicU64,
 }
 
 unsafe impl Sync for PerCpu {}
@@ -47,7 +52,10 @@ static CPUS: [PerCpu; MAX_CPUS] = [const {
         prev: UnsafeCell::new(None),
         need_resched: AtomicBool::new(false),
         idle_now: AtomicBool::new(false),
+        idle_ticks: core::sync::atomic::AtomicU32::new(0),
         started: AtomicBool::new(false),
+        syscalls: AtomicU64::new(0),
+        switches: AtomicU64::new(0),
     }
 }; MAX_CPUS];
 
@@ -58,9 +66,19 @@ struct Queue {
 static SCHED: Spinlock<Queue> = Spinlock::new(Queue { q: VecDeque::new() });
 /// Number of tasks in the run queue (read without the lock by idle CPUs).
 static QUEUED: AtomicU32 = AtomicU32::new(0);
-pub static SWITCHES: AtomicU64 = AtomicU64::new(0);
 /// Set when user mode starts: before that the timer interrupt only counts ticks (self-test).
 pub static LIVE: AtomicBool = AtomicBool::new(false);
+
+/// Context switches since boot (all CPUs).
+pub fn switches() -> u64 {
+    CPUS.iter().map(|c| c.switches.load(Ordering::Relaxed)).sum()
+}
+
+/// System calls since boot (all CPUs).
+#[allow(dead_code)]
+pub fn syscalls() -> u64 {
+    CPUS.iter().map(|c| c.syscalls.load(Ordering::Relaxed)).sum()
+}
 
 pub fn percpu() -> &'static PerCpu {
     &CPUS[cpu::cpu_id()]
@@ -149,7 +167,7 @@ pub fn schedule() {
         return;
     }
     next.oncpu.store(true, Ordering::Release);
-    SWITCHES.fetch_add(1, Ordering::Relaxed);
+    pc.switches.fetch_add(1, Ordering::Relaxed);
     unsafe {
         *pc.prev.get() = Some(prev.clone());
         *pc.current.get() = Some(next.clone());
@@ -223,7 +241,7 @@ fn watchdog() {
     if cpu::cpu_id() != 0 || N.fetch_add(1, Ordering::Relaxed) % 300 != 299 {
         return;
     }
-    crate::println!("watchdog: queued {} switches {}", QUEUED.load(Ordering::Relaxed), SWITCHES.load(Ordering::Relaxed));
+    crate::println!("watchdog: queued {} switches {}", QUEUED.load(Ordering::Relaxed), switches());
     for (i, pc) in CPUS.iter().enumerate() {
         if pc.started.load(Ordering::Relaxed) {
             let cur = unsafe { (*pc.current.get()).as_ref().map(|t| t.tid) };
@@ -294,6 +312,15 @@ pub fn tick_hook() {
     }
     if have_current() {
         percpu().need_resched.store(true, Ordering::Relaxed);
+    }
+    // A CPU that has been idle for two ticks gives its per-CPU heap cache (mm/shared) back to the global heap.
+    let pc = percpu();
+    if pc.idle_now.load(Ordering::Relaxed) {
+        if pc.idle_ticks.fetch_add(1, Ordering::Relaxed) == 1 {
+            crate::mm::heap::flush_cpu();
+        }
+    } else {
+        pc.idle_ticks.store(0, Ordering::Relaxed);
     }
 }
 
@@ -406,27 +433,41 @@ pub fn interrupted() -> bool {
 /// change the state first and then call `wake_*`, so no wakeup is lost.
 pub struct WaitQueue {
     q: Spinlock<Vec<Arc<Task>>>,
+    /// Upper bound of the number of tasks that are in `q` or on their way into it (announced before the condition is checked,
+    /// both under the queue lock).  A waker that finds 0 after a full fence does not take the lock: `fs::notify()` runs on every pipe,
+    /// socket and signal event, and almost never finds a poller.
+    n: core::sync::atomic::AtomicUsize,
 }
 
 impl WaitQueue {
     pub const fn new() -> Self {
-        Self { q: Spinlock::new(Vec::new()) }
+        Self { q: Spinlock::new(Vec::new()), n: core::sync::atomic::AtomicUsize::new(0) }
     }
 
     /// Sleep until `cond` returns Some.  `deadline`: counter value after which ETIMEDOUT is returned.
     /// EINTR if a signal arrives.  `cond` runs with the queue lock held: it must not sleep.
+    ///
+    /// Lost wake-ups: the waiter announces itself in `n` and issues a full fence BEFORE it evaluates `cond`; a waker changes the state,
+    /// issues a full fence and only then reads `n`.  Either the waiter's `cond` sees the new state, or the waker sees `n != 0` and takes
+    /// the lock, which the waiter holds until it is in the queue.
     pub fn wait_until<T>(&self, deadline: Option<u64>, mut cond: impl FnMut() -> Option<T>) -> Result<T, Errno> {
+        use core::sync::atomic::{fence, Ordering::SeqCst};
         let me = current();
         loop {
             {
                 let mut q = self.q.lock();
+                self.n.fetch_add(1, Ordering::Relaxed);
+                fence(SeqCst);
                 if let Some(v) = cond() {
+                    self.n.fetch_sub(1, Ordering::Relaxed);
                     return Ok(v);
                 }
                 if me.signal_pending() {
+                    self.n.fetch_sub(1, Ordering::Relaxed);
                     return Err(EINTR);
                 }
                 if deadline.is_some_and(|d| crate::timer::now() >= d) {
+                    self.n.fetch_sub(1, Ordering::Relaxed);
                     return Err(ETIMEDOUT);
                 }
                 me.state.store(ST_BLOCKED, Ordering::Release);
@@ -441,21 +482,41 @@ impl WaitQueue {
                 cancel_timers(&me, d);
             }
             let mut q = self.q.lock();
+            let before = q.len();
             q.retain(|t| !Arc::ptr_eq(t, &me));
+            self.n.fetch_sub(before - q.len(), Ordering::Relaxed);
         }
     }
 
     pub fn wake_all(&self) {
-        let list = core::mem::take(&mut *self.q.lock());
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if self.n.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let list = {
+            let mut q = self.q.lock();
+            let l = core::mem::take(&mut *q);
+            self.n.fetch_sub(l.len(), Ordering::Relaxed);
+            l
+        };
         for t in list {
             wake(&t);
         }
     }
 
     pub fn wake_one(&self) {
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if self.n.load(Ordering::Relaxed) == 0 {
+            return;
+        }
         let t = {
             let mut q = self.q.lock();
-            if q.is_empty() { None } else { Some(q.remove(0)) }
+            if q.is_empty() {
+                None
+            } else {
+                self.n.fetch_sub(1, Ordering::Relaxed);
+                Some(q.remove(0))
+            }
         };
         if let Some(t) = t {
             wake(&t);

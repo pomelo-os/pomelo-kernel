@@ -1,0 +1,18 @@
+// 1. fs/mod.rs, before `static ROOT`:
+pub mod walkold_tmp;
+pub struct WdCell(Spinlock<(u64, Vec<String>)>);
+impl WdCell {
+    pub fn with<R>(&self, f: impl FnOnce(&(u64, Vec<String>)) -> R) -> R { f(&self.0.lock()) }
+    pub fn with_mut<R>(&self, f: impl FnOnce(&mut (u64, Vec<String>)) -> R) -> R { f(&mut self.0.lock()) }
+}
+pub static WD: WdCell = WdCell(Spinlock::new((0, Vec::new())));
+
+// 2. fs/procfs.rs, in ProcRoot::lookup, before the "heapstat" arm:
+            "walkdiff" => Inode::new_ctl(0o666, || { let (n, bad) = crate::fs::WD.with(|d| (d.0, d.1.clone())); alloc::format!("n={} bad={:?} hist(errno:count)={:?}\n", n, bad, crate::fs::walkold_tmp::HIST.iter().enumerate().filter(|(_, c)| c.load(core::sync::atomic::Ordering::Relaxed) > 0).map(|(i, c)| (i, c.load(core::sync::atomic::Ordering::Relaxed))).collect::<alloc::vec::Vec<_>>()).into_bytes() }, |b| {
+                let t = core::str::from_utf8(b).map_err(|_| EINVAL)?;
+                let mut it = t.split('\x01');
+                let (base, path, f) = (it.next().ok_or(EINVAL)?, it.next().ok_or(EINVAL)?, it.next().ok_or(EINVAL)?);
+                let r = crate::fs::walkold_tmp::compare(base, path, f == "1");
+                crate::fs::WD.with_mut(|d| { d.0 += 1; if let Some(m) = r { d.1.push(m); crate::println!("walkdiff {}", d.1.last().unwrap()); } });
+                Ok(())
+            }),

@@ -15,6 +15,13 @@ Dates are the dates the work was merged into this tree. Verified = re-run by the
 * **x86** (compile-checked only, never booted): huge-page-lite for anonymous memory (512 contiguous 4 KiB frames, not real 2 MiB mappings), `MADV_HUGEPAGE`/`NOHUGEPAGE`/`FREE`, file-mapping readahead window up to 1 MiB, `move_pages` query, `/sys/kernel/mm/transparent_hugepage/*`; synthetic benchmarks in `pomelo/user-tests/` (`gemvbench.c`, `kvarena.c`, `thp_madvise_test.c`).
 * `README.md`, `CHANGELOG.md`, `docs/INTEGRATION-TEST-2026-12-08.md`.
 
+### Lock work (measured on QEMU TCG, ARM64 instruction counts with `-icount shift=0`)
+* **ARM64 path resolution without heap allocations** (`fs::walk`/`resolve` rewritten around a `Walker`; `Arc<str>` cwd/root; stack I/O buffers; mount lookup without the mount-table lock for directories that are not mount points): `openat+close` 5667 -> 3822 instructions (-33%), `stat` 4708 -> 2672 (-43%); heap allocations per `openat+close` 14 -> 3, per `stat` 11 -> 0. Verified against the old resolver on 120,072 random paths with 0 differences.
+* **ARM64 per-CPU free-block cache** in front of the global heap (`mm/shared`, `heap.pcpu=0` switches it off, `/proc/heapstat`): global heap lock acquisitions per `openat+close` 28 -> 0, per `stat` 22 -> 0, per `fork` 50 -> 16; `pomelo/src/mm/heap.rs` is not edited (a build script derives the heap module, so the ARM64 build now needs a host `cc`).
+* Low-risk items: announced-waiter count so `fs::notify()` skips its lock with no pollers; per-CPU syscall and switch counters.
+* Other syscalls move by about +-2% (inside noise); boot time unchanged (61.73 -> 61.84 ms instruction-count). With QEMU's ~350k exceptions/s ceiling the multi-CPU scaling is mostly hidden: `open` on 4 CPUs went 1.19x -> about 2.04x scaling in the benchmark but wall-clock results carry 5-15% layout noise. Not attempted: narrowing the address-space lock (`Mm.inner`), per-CPU run queues.
+* **x86**: ten more system calls bypass the big kernel lock (`uname`, `clock_getres`, `getrlimit`, `getresuid`/`getresgid`, `getpgid(0)`, `getsid`, `set_tid_address`, `umask`, `set_robust_list`; `fastoff` switches each off). Verified by KVM boot at smp 1/2/4 and a 4-thread test; **no performance number was measured** and the common calls (`open`, `stat`, `mmap`, `clone`, `poll`) still take the big lock. Analysis: `docs/lock-scaling/X86-BKL.md`.
+
 ### Changed
 * ARM64: `mmap`/`munmap` and `pwrite` fast paths (W^X tag no longer grows `Vma`; cached maximum file size); physical-frame initialisation sets whole words (about 5.7 ms less in instruction-count boot time, offsetting KASLR cost).
 * ARM64 TCP: fixed a race in `passive_open` (half-open slot reserved atomically).

@@ -217,6 +217,7 @@ extern "C" fn kmain(dtb: u64, kernel_phys: u64, entry_el: u64, kaslr_report: u64
     }
     hardening::init_late(&platform);
     let platform = platform;
+    mm::heap::set_enabled(!platform.has_arg("heap.pcpu=0")); // per-CPU free-block cache (mm/shared), on by default
     console::BOOT_TIME.store(platform.has_arg("arm64.boot_time"), core::sync::atomic::Ordering::Relaxed);
     let probe = gic::Probe::from_args(&platform);
     if let Err(why) = gic::init(&platform.gic, platform.timer_virt_irq, probe).and_then(|_| gic::init_cpu()) {

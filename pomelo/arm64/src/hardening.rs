@@ -433,6 +433,13 @@ pub fn meminfo() -> String {
     )
 }
 
+/// /proc/heapstat: kernel heap call counters ("allocs deallocs global-lock-acquisitions ..."), snapshot taken first thing so that the
+/// tests can diff two reads (the read itself allocates; calibrate with an empty interval).
+pub fn heapstat() -> String {
+    let s = crate::mm::heap::stats();
+    format!("used {}\nallocs {}\ndeallocs {}\nlocks {}\nhits {}\nrefills {}\nflushes {}\ncached_bytes {}\npcpu {}\nuncached_le1K {}\nuncached_le2K {}\nuncached_le4K {}\nuncached_le8K {}\nuncached_le16K {}\nuncached_le64K {}\nuncached_le1M {}\nuncached_gt1M {}\n", crate::mm::heap::used(), s.allocs, s.deallocs, s.locks, s.hits, s.refills, s.flushes, s.cached_bytes, s.enabled as u8, s.big[0], s.big[1], s.big[2], s.big[3], s.big[4], s.big[5], s.big[6], s.big[7])
+}
+
 /// The text of /proc/hardening (the node is mode 0400, root only).
 pub fn proc_hardening() -> String {
     let sctlr = crate::sysreg_read!("sctlr_el1");
