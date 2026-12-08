@@ -1,0 +1,17 @@
+[package]
+name = "pomelofs"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "PomeloFS: a copy-on-write, authenticated, snapshotting file system engine (no_std, host-testable)"
+
+# No external dependencies: everything that touches user data is in this tree.
+[dependencies]
+
+[profile.release]
+overflow-checks = true
+debug = true
+
+[[bin]]
+name = "mkfs-pomelofs"
+path = "src/bin/mkfs-pomelofs.rs"

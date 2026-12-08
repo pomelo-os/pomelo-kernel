@@ -1,0 +1,11 @@
+[package]
+name = "ntfs-ro"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Read-only NTFS parser for untrusted media: no_std + alloc, host-testable, fuzz-hardened"
+
+[dependencies]
+
+[profile.release]
+overflow-checks = true   # as in the kernel: arithmetic overflow must surface in tests

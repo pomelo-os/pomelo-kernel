@@ -1,0 +1,13 @@
+[package]
+name = "pomelo-arm64-mmc-model-test"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Host-side test of the SD / eMMC initialisation sequence (arm64/src/drivers/mmc.rs) against a software model of cards"
+
+# A host program: build with `--target <host triple>` (the Makefile does), because the directory above
+# configures the bare-metal aarch64 target.
+[workspace]
+
+[dependencies]
+sd-proto = { path = "../../../sd-proto" }

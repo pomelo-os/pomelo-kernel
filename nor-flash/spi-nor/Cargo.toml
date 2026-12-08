@@ -1,0 +1,9 @@
+[package]
+name = "spi-nor"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "NOR flash support for Pomelo (spi-nor): no_std, zero dependencies, architecture independent"
+
+[dependencies]
+nor-core = { path = "../nor-core" }

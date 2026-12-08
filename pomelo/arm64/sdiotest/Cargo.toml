@@ -1,0 +1,11 @@
+[package]
+name = "pomelo-arm64-sdiotest"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Host-side test of the aarch64 kernel's SDIO function layer (arm64/src/drivers/sdio.rs) against a software model of an SDIO card"
+
+# A host program: build with `--target <host triple>` (the Makefile does), because the directory above configures the bare-metal aarch64 target.
+[workspace]
+
+[dependencies]

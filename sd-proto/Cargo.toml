@@ -1,0 +1,11 @@
+[package]
+name = "sd-proto"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "SD memory card protocol: CSD/CID/SCR/SD-status/CMD6 parsing, speed-mode selection, CMD11 voltage switch and the init state machine over a Host trait. no_std + alloc, architecture independent, host-testable"
+
+[dependencies]
+
+[profile.release]
+overflow-checks = true

@@ -1,0 +1,11 @@
+[package]
+name = "fuse-proto"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "FUSE kernel<->server wire protocol (7.x): request encoding and untrusted-reply validation. no_std + alloc, architecture independent, host-testable"
+
+[dependencies]
+
+[profile.release]
+overflow-checks = true

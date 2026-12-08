@@ -1,0 +1,11 @@
+[package]
+name = "i2c-core"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "I2C master core: bus trait, messages, errors, SMBus emulation, bus recovery, BCM2835 BSC and DesignWare controller state machines over abstract register access. no_std + alloc, host-testable"
+
+[dependencies]
+
+[profile.release]
+overflow-checks = true

@@ -1,0 +1,16 @@
+[package]
+name = "hfsplus-ro"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Read-only HFS+/HFSX, APFS and UDIF (.dmg) parsers for untrusted media: no_std + alloc, host-testable"
+
+[dependencies]
+
+[[bin]]
+name = "pomelo-dmg"
+path = "src/bin/pomelo-dmg.rs"
+
+[profile.release]
+overflow-checks = true   # as in the kernel: arithmetic overflow must surface in tests
+debug = true

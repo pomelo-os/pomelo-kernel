@@ -1,0 +1,13 @@
+[package]
+name = "esp-drv"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "ESP32 RISC-V chip drivers (UART, GPIO, SYSTIMER, WDT, RNG, INTMTX, eFuse, I2C, SPI) over the esp-regs Mmio trait; tested against mock register models only"
+
+[dependencies]
+esp-regs = { path = "../esp-regs" }
+i2c-core = { path = "../../i2c-core" }
+
+[dev-dependencies]
+esp-regs = { path = "../esp-regs", features = ["mock"] }

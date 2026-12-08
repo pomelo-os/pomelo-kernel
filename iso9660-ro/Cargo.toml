@@ -1,0 +1,12 @@
+[package]
+name = "iso9660-ro"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Read-only ISO 9660 (ECMA-119) with Rock Ridge and Joliet for untrusted media: no_std + alloc, host-testable, fuzz-hardened"
+
+[dependencies]
+
+[profile.release]
+overflow-checks = true   # as in the kernel: arithmetic overflow must surface in tests
+debug = true

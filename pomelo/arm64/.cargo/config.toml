@@ -1,0 +1,20 @@
+# aarch64 port: soft-float target (the kernel never touches FP/SIMD registers, so traps need not save them).
+[build]
+target = "aarch64-unknown-none-softfloat"
+
+[target.aarch64-unknown-none-softfloat]
+rustflags = [
+  "-C", "relocation-model=pie",
+  # Cortex-A53 erratum 835769 (r0p0-r0p4, includes the Pi 3 / Zero 2 W SoC): no multiply-accumulate right behind a memory access.
+  # Costs a few padding nops; harmless on every other core.  Erratum 843419 has no linker fix here: tools/arm64-a53-scan.py scans for it.
+  "-C", "target-feature=+fix-cortex-a53-835769",
+  "-C", "force-frame-pointers=yes",
+  "-C", "link-arg=-Tlinker.ld",
+  "-C", "link-arg=-zmax-page-size=0x1000",
+  # KASLR (src/kaslr.rs, boot.S): position independent code, relocated by boot.S from .rela.dyn before kmain.
+  "-C", "link-arg=-pie",
+  "-C", "link-arg=--no-dynamic-linker",
+  "-C", "link-arg=--apply-dynamic-relocs",   # data holds the link-time addresses until (and unless) boot.S slides the image
+  "-C", "link-arg=-znorelro",
+  "-C", "link-arg=-ztext",
+]

@@ -1,0 +1,8 @@
+[package]
+name = "lvm2"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "LVM2 on-disk format: PV labels, text metadata, linear/striped logical volume mapping (no_std, host-testable)"
+
+[dependencies]

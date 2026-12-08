@@ -1,0 +1,42 @@
+[package]
+name = "pomelo-arm64"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Pomelo OS kernel, aarch64 port, phase 1 (minimal boot on QEMU virt; see docs/arm64.md)"
+
+[[bin]]
+name = "pomelo-arm64"
+path = "src/main.rs"
+test = false
+bench = false
+
+# A package of its own (not part of the x86_64 kernel package one directory up): the x86 build never sees it.
+[workspace]
+
+# No dependencies: own code only, plus ../src/mm/heap.rs of the x86_64 kernel included by path (src/mm/mod.rs).
+[dependencies]
+ntfs-ro = { path = "../../ntfs-ro" }
+cred-core = { path = "../../cred-core" }
+fuse-proto = { path = "../../fuse-proto" }
+nmea = { path = "../../nmea" }
+ir-decode = { path = "../../ir-decode" }
+bt-hci = { path = "../../bt-hci" }
+i2c-core = { path = "../../i2c-core" }
+touch-proto = { path = "../../touch-proto" }
+wifi-fullmac = { path = "../../wifi-fullmac" }
+sd-proto = { path = "../../sd-proto" }
+emmc-proto = { path = "../../emmc-proto" }
+netlimit = { path = "../../netlimit" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+debug = true
+overflow-checks = true
+lto = true
+codegen-units = 1

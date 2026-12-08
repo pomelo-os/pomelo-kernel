@@ -1,0 +1,13 @@
+[package]
+name = "nor-tests"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+publish = false
+
+[dependencies]
+nor-core = { path = "../nor-core" }
+spi-nor = { path = "../spi-nor" }
+nor-sim = { path = "../nor-sim" }
+nor-part = { path = "../nor-part" }
+nor-log = { path = "../nor-log" }

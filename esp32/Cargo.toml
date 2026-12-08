@@ -1,0 +1,14 @@
+[workspace]
+members = ["esp-regs", "esp-drv", "esp-boot", "esp-mkimage"]
+resolver = "3"
+
+[profile.release]
+overflow-checks = true
+
+[profile.dev]
+opt-level = 1
+overflow-checks = true
+
+[profile.test]
+opt-level = 2
+overflow-checks = true

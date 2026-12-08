@@ -1,0 +1,9 @@
+[package]
+name = "nor-part"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "NOR flash support for Pomelo (nor-part): no_std, zero dependencies, architecture independent"
+
+[dependencies]
+nor-core = { path = "../nor-core" }

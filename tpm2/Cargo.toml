@@ -1,0 +1,9 @@
+[package]
+name = "tpm2"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Minimal TPM 2.0 client: PCRs, NV counters, random numbers, sealing data to PCR values (no_std, transport-agnostic)"
+
+[dependencies]
+pomelofs = { path = "../pomelofs" }

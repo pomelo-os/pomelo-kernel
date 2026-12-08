@@ -1,0 +1,11 @@
+[package]
+name = "emmc-proto"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "eMMC (JEDEC JESD84-B51) card protocol: CID/CSD/EXT_CSD parsing, init state machine over a Host trait, speed-mode selection, erase/cache/partition commands, mock card for tests. no_std + alloc, architecture independent, host-testable"
+
+[dependencies]
+
+[profile.release]
+overflow-checks = true

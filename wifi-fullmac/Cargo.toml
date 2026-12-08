@@ -1,0 +1,11 @@
+[package]
+name = "wifi-fullmac"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Host side of a Broadcom/Cypress FullMAC WiFi chip (CYW43455, brcmfmac-style SDPCM/BCDC over SDIO): protocol, scan/join state machine, regulatory table, bring-up, mock chip. no_std + alloc, host-testable"
+
+[dependencies]
+
+[profile.release]
+overflow-checks = true

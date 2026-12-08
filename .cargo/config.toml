@@ -1,0 +1,6 @@
+# Offline dependency sources for the Pomelo kernel build (paths are relative to this directory).
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor"

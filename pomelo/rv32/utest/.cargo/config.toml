@@ -1,0 +1,5 @@
+[build]
+target = "riscv32imc-unknown-none-elf"
+
+[target.'cfg(target_arch = "riscv32")']
+rustflags = ["-C", "relocation-model=static", "-C", "link-arg=--no-relax"]

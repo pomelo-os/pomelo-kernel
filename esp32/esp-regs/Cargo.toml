@@ -1,0 +1,12 @@
+[package]
+name = "esp-regs"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "ESP32-C3/C5/C6/P4 memory maps, peripheral base tables with per-entry confidence, register offsets and a typed MMIO trait (volatile + mock). no_std, no dependencies. NOT verified on silicon"
+
+[features]
+default = []
+mock = []
+
+[dependencies]
