@@ -2658,6 +2658,16 @@ fn sys_arch_prctl(p: &Process, code: u64, addr: u64) -> SysResult {
     }
 }
 
+/// (soft, hard) limit `r` (< RLIM_COUNT) of `t`: atomics only (also used by the lock-free path in fast.rs).
+pub(super) fn rlimit_get(t: &Process, r: usize) -> (u64, u64) {
+    const RLIMIT_NICE: usize = 13;
+    match r {
+        task::RLIMIT_MEMLOCK => (t.memlock[0].load(Ordering::Relaxed), t.memlock[1].load(Ordering::Relaxed)),
+        RLIMIT_NICE => (0, 0), // nice can be raised but never lowered without euid 0 (docs/scheduler.md)
+        _ => (t.rlim[r][0].load(Ordering::Relaxed), t.rlim[r][1].load(Ordering::Relaxed)),
+    }
+}
+
 fn sys_prlimit64(p: &Process, pid: u64, resource: u64, new: u64, old: u64) -> SysResult {
     use task::{RLIMIT_CPU, RLIMIT_MEMLOCK, RLIM_COUNT, RLIM_INF};
     const RLIMIT_NICE: usize = 13;
@@ -2677,13 +2687,7 @@ fn sys_prlimit64(p: &Process, pid: u64, resource: u64, new: u64, old: u64) -> Sy
         return Err(EINVAL);
     }
     let r = resource as usize;
-    let get = |r: usize| -> (u64, u64) {
-        match r {
-            RLIMIT_MEMLOCK => (t.memlock[0].load(Ordering::Relaxed), t.memlock[1].load(Ordering::Relaxed)),
-            RLIMIT_NICE => (0, 0), // nice can be raised but never lowered without euid 0 (docs/scheduler.md)
-            _ => (t.rlim[r][0].load(Ordering::Relaxed), t.rlim[r][1].load(Ordering::Relaxed)),
-        }
-    };
+    let get = |r: usize| rlimit_get(t, r);
     if old != 0 {
         let (cur, max) = get(r);
         let mut out = [0u8; 16];
@@ -2923,7 +2927,8 @@ fn sys_nanosleep(p: &Process, req: u64, rem: u64, absolute: Option<u64>) -> SysR
     }
 }
 
-fn sys_uname(p: &Process, buf: u64) -> SysResult {
+/// The `struct utsname` that `uname` returns (shared with the lock-free path in fast.rs).
+pub(super) fn uname_bytes() -> [u8; 65 * 6] {
     // struct utsname: six 65-byte NUL-terminated fields.
     let host = compat::hostname();
     let mut uts = [0u8; 65 * 6];
@@ -2938,7 +2943,11 @@ fn sys_uname(p: &Process, buf: u64) -> SysResult {
     for (i, f) in fields.iter().enumerate() {
         uts[i * 65..i * 65 + f.len()].copy_from_slice(f);
     }
-    uwrite(p, buf, &uts).map(|_| 0)
+    uts
+}
+
+fn sys_uname(p: &Process, buf: u64) -> SysResult {
+    uwrite(p, buf, &uname_bytes()).map(|_| 0)
 }
 
 /// `struct statfs` for the file system `inode` lives on.

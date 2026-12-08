@@ -27,7 +27,7 @@ pub static DISABLED: core::sync::atomic::AtomicBool = core::sync::atomic::Atomic
 /// `fastoff=MASK` (decimal) turns single fast paths off, for bisecting: bit i = the i-th entry of `LIST`, bit 63 = the
 /// page-fault path.
 pub static OFF: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-const LIST: [u64; 20] = [0, 1, 24, 39, 96, 102, 104, 107, 108, 110, 111, 186, 201, 202, 228, 5, 8, 17, 18, 3];
+const LIST: [u64; 30] = [0, 1, 24, 39, 96, 102, 104, 107, 108, 110, 111, 186, 201, 202, 228, 5, 8, 17, 18, 3, 63, 229, 97, 118, 120, 121, 124, 218, 95, 273];
 
 fn off(nr: u64) -> bool {
     LIST.iter().position(|&n| n == nr).is_some_and(|i| OFF.load(Ordering::Relaxed) & (1 << i) != 0)
@@ -35,7 +35,8 @@ fn off(nr: u64) -> bool {
 
 /// Does system call `nr` have a lock-free implementation?
 pub const fn bkl_free(nr: u64) -> bool {
-    matches!(nr, 0 | 1 | 3 | 5 | 8 | 17 | 18 | 39 | 96 | 102 | 104 | 107 | 108 | 110 | 111 | 24 | 186 | 201 | 202 | 228)
+    matches!(nr, 0 | 1 | 3 | 5 | 8 | 17 | 18 | 39 | 96 | 102 | 104 | 107 | 108 | 110 | 111 | 24 | 186 | 201 | 202 | 228
+            | 63 | 229 | 97 | 118 | 120 | 121 | 124 | 218 | 95 | 273)
 }
 
 /// Try to run the system call in `tf.rax` without the big lock.  True = done (the frame is ready to return to user
@@ -160,6 +161,56 @@ fn run(me: &Arc<Thread>, tf: &TrapFrame) -> Option<u64> {
                 None
             }
         }
+        // uname: the host name is behind its own spinlock; nothing else is read.
+        63 => user_out(me, a0, &super::uname_bytes()).then_some(0),
+        // clock_getres: constant 1 ns; a bad clock id (EINVAL) or a null pointer is left to the normal path.
+        229 => {
+            if a0 > 11 || a1 == 0 {
+                return None;
+            }
+            let mut res = [0u8; 16];
+            res[8..].copy_from_slice(&1u64.to_le_bytes());
+            user_out(me, a1, &res).then_some(0)
+        }
+        // getrlimit(resource, *rlim): reads two atomics.  A bad resource (EINVAL) is left to the normal path.
+        97 => {
+            if a0 as usize >= crate::task::RLIM_COUNT {
+                return None;
+            }
+            let (cur, max) = super::rlimit_get(p, a0 as usize);
+            let mut out = [0u8; 16];
+            out[..8].copy_from_slice(&cur.to_le_bytes());
+            out[8..].copy_from_slice(&max.to_le_bytes());
+            user_out(me, a1, &out).then_some(0)
+        }
+        // getresuid / getresgid: one snapshot of the credentials, stored only if all three destinations are writable (no partial store).
+        118 | 120 => {
+            let c = p.cred.lock();
+            let ids = if tf.rax == 118 { [c.ruid, c.euid, c.suid] } else { [c.rgid, c.egid, c.sgid] };
+            drop(c);
+            let guard = p.mm.read();
+            let mm = guard.as_ref()?;
+            if ![a0, a1, a2].iter().all(|&ptr| mm.present(ptr, 4, true)) {
+                return None;
+            }
+            for (ptr, id) in [a0, a1, a2].into_iter().zip(ids) {
+                let ok = mm.copy_out_present(ptr, &id.to_le_bytes());
+                debug_assert!(ok);
+            }
+            Some(0)
+        }
+        // getpgid(0) / getsid(0): another pid needs the process table (normal path).
+        121 => (a0 == 0).then(|| p.pgid.load(Ordering::Relaxed) as u64),
+        124 => Some(p.sid.load(Ordering::Relaxed) as u64),
+        // set_tid_address: one atomic store in the calling thread.
+        218 => {
+            me.clear_child_tid.store(a0, Ordering::Relaxed);
+            Some(me.tid as u64)
+        }
+        // umask: one atomic swap.
+        95 => Some(p.umask.swap(a0 as u32 & 0o777, Ordering::Relaxed) as u64),
+        // set_robust_list: accepted and ignored by the normal path too.
+        273 => Some(0),
         0 => read(me, a0, a1, a2),
         1 => write(me, a0, a1, a2),
         17 => pread(me, a0, a1, a2, tf.r10),
