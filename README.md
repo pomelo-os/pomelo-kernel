@@ -50,6 +50,7 @@ python3 -I pomelo/tools/arm64-user-test.py --image out/arm64/Image --jobs 3
   ASLR and kernel KASLR, kernel stack guard pages, PAC/BTI (assembly level), Spectre v1/v2 mitigations, SYN cookies and
   RFC 5961 handling, per-device node permissions (non-root denial is tested). `/proc/hardening` lists honestly what is **not** done.
 * **Small trusted base.** The ARM64 and RV32 kernels have no crates.io dependencies. The x86 kernel depends only on `smoltcp`.
+* **Locking.** The x86 kernel still serialises most system calls and all traps through one big kernel lock (BKL); the aarch64 kernel has per-subsystem locks, but its global heap lock is the next bottleneck. Lessons: every new subsystem must state in its module header which lock protects which data and the lock order, and must not rely on an outer big lock implicitly; lock-free fast paths (`pomelo/src/syscall/fast.rs`) are added only for calls whose data and lock order are written down (`docs/lock-scaling/X86-BKL.md`, `docs/lock-scaling/LOCKS.md`). Anything that touches locking needs a multi-CPU stress test and before/after measurements in the same change.
 * **RV32 without an MMU.** Isolation by PMP, tasks are spawned (no `fork`), see [`docs/RV32.md`](docs/RV32.md).
 
 More: [`docs/P4.md`](docs/P4.md) (ESP32-P4 bring-up and first-boot checklist), [`docs/RV32-STORAGE.md`](docs/RV32-STORAGE.md),
