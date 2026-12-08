@@ -7,8 +7,65 @@ name = "cred-core"
 version = "0.1.0"
 
 [[package]]
+name = "emmc-proto"
+version = "0.1.0"
+
+[[package]]
+name = "nor-core"
+version = "0.1.0"
+
+[[package]]
+name = "nor-log"
+version = "0.1.0"
+dependencies = [
+ "nor-core",
+]
+
+[[package]]
+name = "nor-part"
+version = "0.1.0"
+dependencies = [
+ "nor-core",
+]
+
+[[package]]
+name = "nor-sim"
+version = "0.1.0"
+dependencies = [
+ "nor-core",
+ "spi-nor",
+]
+
+[[package]]
 name = "pomelo-rv32"
 version = "0.1.0"
 dependencies = [
  "cred-core",
+ "nor-core",
+ "nor-part",
+ "pomelo-stor",
+]
+
+[[package]]
+name = "pomelo-stor"
+version = "0.1.0"
+dependencies = [
+ "emmc-proto",
+ "nor-core",
+ "nor-log",
+ "nor-part",
+ "nor-sim",
+ "sd-proto",
+ "spi-nor",
+]
+
+[[package]]
+name = "sd-proto"
+version = "0.1.0"
+
+[[package]]
+name = "spi-nor"
+version = "0.1.0"
+dependencies = [
+ "nor-core",
 ]

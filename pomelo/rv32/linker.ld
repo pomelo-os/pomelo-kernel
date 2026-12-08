@@ -19,7 +19,9 @@ SECTIONS
     . = ALIGN(16);
     __utext_end = .;
   } > UTEXT
-  .data : ALIGN(16) {
+  /* LMA of .data: in place (RAM-only maps, e.g. qemu-virt) unless the chip map defines __data_in_flash, in which case the initial
+   * values are stored in the flash image right behind the user image and copied to RAM by boot.S (docs/P4.md). */
+  .data : AT(DEFINED(__data_in_flash) ? ALIGN(__utext_end, 16) : ADDR(.data)) ALIGN(16) {
     __data_start = .;
     *(.data .data.* .sdata .sdata.*)
     . = ALIGN(16);
@@ -43,6 +45,10 @@ SECTIONS
     __heap_start = .;
   } > RAM
   __heap_end = ORIGIN(RAM) + LENGTH(RAM);
+  __data_lma = LOADADDR(.data);
+  /* Optional second RAM (PSRAM): the chip map has a PSRAM region (possibly empty).  Handed to the heap as a second arena. */
+  __psram_start = ORIGIN(PSRAM);
+  __psram_end = ORIGIN(PSRAM) + LENGTH(PSRAM);
   /DISCARD/ : { *(.eh_frame .eh_frame_hdr .comment .riscv.attributes) }
 }
 ASSERT(SIZEOF(.data) == 0 || 1, "")

@@ -15,7 +15,7 @@ TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 zstd -dc "$HERE/baseline-src.tar.zst" | tar -x -C "$TMP"
 BASE=$TMP/pomelo-src
 ( cd "$BASE" && sha256sum -c --quiet "$HERE/BASELINE.sha256" ) || { echo "make-patch: baseline-src.tar.zst does not match BASELINE.sha256" >&2; exit 1; }
-CRATES="pomelo pomelofs lvm2 tpm2 partparse ntfs-ro hfsplus-ro btrfs-ro squashfs-ro iso9660-ro nmea ir-decode bt-hci i2c-core touch-proto wifi-fullmac sd-proto emmc-proto cred-core netlimit esp32 nor-flash rv32 tools"
+CRATES="pomelo jpeg-dec h264-dec pomelofs lvm2 tpm2 partparse ntfs-ro hfsplus-ro btrfs-ro squashfs-ro iso9660-ro nmea ir-decode bt-hci i2c-core touch-proto wifi-fullmac sd-proto emmc-proto cred-core netlimit esp32 nor-flash rv32 tools"
 list() { ( cd "$1" && for c in $CRATES; do [ -d $c ] && find $c \( -name 'target*' -o -name build -o -name .git -o -name vendor -o -name __pycache__ \) -prune -o -type f ! -name '*.o' ! -name '*.log' ! -name '*.key' ! -name '*.pem' ! -name '*.csr' ! -name '*.pyc' ! -name '*.orig' ! -name '*.rej' -print; done ) | sort; }
 list "$BASE" > "$TMP/b.lst"; list "$ED" > "$TMP/e.lst"
 sort -u "$TMP/b.lst" "$TMP/e.lst" > "$TMP/all.lst"

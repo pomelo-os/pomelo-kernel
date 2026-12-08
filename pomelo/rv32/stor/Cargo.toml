@@ -1,0 +1,27 @@
+[package]
+name = "pomelo-stor"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Storage for the Pomelo rv32 no-MMU kernel: BlockDev layer + cache, NOR/SD/eMMC adapters, SPI-mode SD host, PFS (a small power-fail-safe wear-levelled file system). no_std + alloc, no atomics. Host-tested and QEMU-tested with RAM models only; register drivers under src/dev are UNVERIFIED (docs/RV32-STORAGE.md)"
+
+[lib]
+test = true
+
+[dependencies]
+nor-core = { path = "../../../nor-flash/nor-core" }
+spi-nor = { path = "../../../nor-flash/spi-nor" }
+nor-sim = { path = "../../../nor-flash/nor-sim" }
+nor-part = { path = "../../../nor-flash/nor-part" }
+nor-log = { path = "../../../nor-flash/nor-log" }
+sd-proto = { path = "../../../sd-proto" }
+emmc-proto = { path = "../../../emmc-proto" }
+
+[profile.release]
+overflow-checks = true
+
+[workspace]
+
+[profile.test]
+opt-level = 2
+overflow-checks = true

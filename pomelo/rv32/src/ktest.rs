@@ -131,6 +131,11 @@ pub extern "C" fn thread(_: usize) {
         (m1 - m0) * 1_000_000 / crate::chip::TIMEBASE_HZ
     );
     sched::sleep_ms(20);
+    // atomics/spinlock selection, PSRAM arena policy, SMP (ktest_p4.rs)
+    FAILS.store(FAILS.load(Ordering::Relaxed) + crate::ktest_p4::run(), Ordering::Relaxed);
+    // ---- storage (BEGIN) ----
+    FAILS.store(FAILS.load(Ordering::Relaxed) + crate::stor_ktest::run(), Ordering::Relaxed);
+    // ---- storage (END) ----
     let f = FAILS.load(Ordering::Relaxed);
     println!("ktest summary: {}", if f == 0 { "PASS" } else { "FAIL" });
     DONE.store(true, Ordering::Release);

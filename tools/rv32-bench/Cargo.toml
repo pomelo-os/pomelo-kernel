@@ -1,0 +1,28 @@
+# Bare-metal rv32 harness that runs the jpeg-dec / h264-dec decoders on a stream baked in at build time, for instruction counting
+# with tools/rv32-bench/sim (a small RV32IM interpreter; QEMU's riscv32 target is not installed on this host).
+# Build + run: tools/rv32-bench/run.sh <h264|jpeg> <stream-file>
+[package]
+name = "rv32-bench"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+
+[features]
+h264 = ["dep:h264-dec"]
+jpeg = ["dep:jpeg-dec"]
+
+[dependencies]
+h264-dec = { path = "../../h264-dec", optional = true }
+jpeg-dec = { path = "../../jpeg-dec", optional = true }
+
+[profile.release]
+opt-level = 2
+overflow-checks = true
+codegen-units = 1
+panic = "abort"
+debug = false
+
+[profile.dev]
+panic = "abort"
+
+[workspace]

@@ -1,0 +1,11 @@
+[package]
+name = "jpeg-dec"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Baseline sequential JPEG decoder: integer-only, no_std, no alloc, no unsafe, streaming MCU-row output (Gray8/RGB565/RGB888), strict limits. Progressive is rejected"
+
+[dependencies]
+
+[profile.release]
+overflow-checks = true

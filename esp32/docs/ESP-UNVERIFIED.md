@@ -146,3 +146,58 @@ for these instead of guessing.
 * WDT disable sequence under real write-protect timing; C6/C5/P4 may also need clock-enable of the timer-group WDT first.
 * SPI1 user commands while XIP is active (cache must be quiesced; owned by the flash-driver agent).
 * Anything involving DMA, PSRAM, caches/MMU setup, power domains, sleep: not touched.
+
+## 6. Kernel chip file for the P4 (`pomelo/rv32/chips/p4.x`, `pomelo/rv32/src/chip/{p4,intc,uart,timer,timer_systimer}.rs`, `boot.S`)
+
+Added with the P4 port of the rv32 kernel (docs/P4.md).  The image builds (`./build-rv32.sh --chip p4 --target riscv32imafc`) and its ELF layout
+is checked by `rv32-test.py --mode p4-image`; that proves only that the linker script and the Rust compile, NOT any item below.  Nothing here was
+run on a P4, nor on any P4 emulator.  Keys follow the `Chip/Item` convention of section 1; every row is also commented UNVERIFIED in the source.
+
+| Key | Value in the source | Confidence | Check against |
+|---|---|---|---|
+| P4/Kernel/Uart0 | base 0x500C_A000, FIFO +0x00, STATUS +0x1C (RXCNT [9:0], TXCNT [25:16]), TX depth 128 | Low (same as section 1) | P4 TRM UART chapter |
+| P4/Kernel/UartInit | ROM/bootloader leaves UART0 configured (115200 8N1); the kernel does not touch baud/clock | Guess | what the 2nd-stage bootloader really does; esptool monitor baud |
+| P4/Kernel/SysTimer | base 0x500D_E000, 16 MHz, UNIT0 value latch via UNIT0_OP.UPDATE/VALUE_VALID, TARGETn_HI/LO + COMP_LOAD, one-shot (TARGETn_CONF = 0), CONF.TARGETn_WORK_EN = 1<<(24-n), INT_ENA/INT_CLR bit n | Low | P4 TRM SYSTIMER chapter (offsets are the C3 ones) |
+| P4/Kernel/TickPerHart | comparator 0 serves hart 0, comparator 1 serves hart 1 (alarm n -> core n) | Guess | the matrix routing decides this, not the comparator number |
+| P4/Kernel/IntMtx | base 0x500D_6000, map register of source n at +4n | Guess | P4 TRM interrupt matrix |
+| P4/Kernel/Clic | base 0x2080_0000, clicintie[line] at +0x1000+4*line+1 | Guess | P4 TRM CLIC chapter / RISC-V CLIC spec |
+| P4/Kernel/IntSources | SYSTIMER target0 = 57, target1 = 58, CPU_INTR_FROM_CPU_0/1 = 77/78 | Guess | P4 TRM interrupt source table |
+| P4/Kernel/IntLines | tick = CPU line 20, IPI = line 21, delivered as mcause code 16+line (CLIC) | Guess | P4 TRM; whether the core runs in CLIC mode at all after reset |
+| P4/Kernel/MtvecMode | kernel installs `mtvec = trap_entry` (direct mode, MODE=0) and nothing else; a CLIC-mode core would need `mtvec |= 3`, `mtvt`, `mintthresh` set up | Unknown | P4 TRM / core manual: reset value of mtvec MODE |
+| P4/Kernel/IpiReg | CPU_INTR_FROM_CPU_n at 0x500E_5000 + 4n, write 1 raises, write 0 clears | Guess | P4 TRM HP_SYS (SYSREG) chapter |
+| P4/Kernel/Core1Release | HP_SYS_CLKRST at 0x500E_6000 + 0x20: bit0 clock enable, bit1 reset (clear to release) | Guess | P4 TRM; also whether core 1 then starts at the ROM reset vector (assumed) or at a programmable boot address |
+| P4/Kernel/Core1Park | core 1 reaches `_start` (same image) and parks in `wfi` on `SMP_GO`; relies on core 1 having mhartid = 1 | Medium | |
+| P4/Kernel/Wdt | TIMG0 at 0x500C_2000: write key 0x50D83AA1 to +0x64, clear WDTCONFIG0 (+0x48), relock; RWDT/SWD (LP_WDT) NOT disabled | Low | TRM; the bootloader may leave RWDT/SWD running: the board resets ~1 s after boot if so |
+| P4/Kernel/Rng | no hardware RNG hook (returns None): the kernel PRNG gets only timer/jitter entropy | n/a | add the RNG register once verified |
+| P4/Kernel/Counters | `instret()`/`cycles()` read SYSTIMER (mcycle/minstret may not exist or may be custom CSRs) | Unknown | core manual |
+| P4/Kernel/Poweroff | no reset register known: `poweroff()` masks interrupts and loops in `wfi` | Unknown | RTC/LP reset register |
+| P4/Kernel/MemMap | KTEXT = flash XIP window 0x4000_0020 (2 MiB), UTEXT = 0x4020_0000 (64 KiB), RAM = HP L2 SRAM 0x4FF0_0000 length 640 KiB, PSRAM window 0x4800_0000 length 32 MiB | Low (SRAM/flash as section 2), Guess (PSRAM) | P4 TRM memory map |
+| P4/Kernel/SramReserve | top 128 KiB of the 768 KiB (0x4FFA_0000..) left to ROM/bootloader data | Guess | esp32p4.ld `__bootloader_reserved_*`; how much the 2nd-stage bootloader really occupies after jumping to the app |
+| P4/Kernel/ImageLoad | 2nd-stage bootloader maps the flash image segments (text at 0x4000_0020, user image at 0x4020_0000) as XIP and either loads `.data` at its VMA (0x4FF0_0000, copy skipped) or leaves it at its LMA behind the user image (boot.S copies it) | Low | esp-mkimage must emit the right segments: 64 KiB alignment rule `file_off % 64K == vaddr % 64K` for the two flash segments; **the kernel ELF has a user-image segment at 0x4020_0000 that esp-mkimage has not been taught about** |
+| P4/Kernel/Psram | PSRAM controller, MMU mapping and cache setup are NOT done by the kernel; it only probes pattern write/readback at both ends of the window with access faults tolerated, and keeps SRAM-only if the probe fails | Unknown | bootloader PSRAM init (`CONFIG_SPIRAM`) and its vaddr; cache line/write-back behaviour; whether PMP over the cached window needs extra care |
+| P4/Kernel/Pmp | 16 PMP entries, 4-byte granule, TOR supported, no Smepmp: probed at boot but 16 is assumed in the data structures | Medium | detected values appear in the boot banner |
+| P4/Kernel/PmpPerHart | each hart has its own PMP CSRs; the kernel programs both, the same locked entries, each its own stack guard | Medium | |
+| P4/Kernel/Fpu | `mstatus.FS` at bits 14:13, FS=Off at reset assumed, illegal-instruction trap on FP use when Off (decoded from mtval; mtval = 0 falls back to retry-once) | Medium | core manual: does the core report the instruction in mtval; does it implement FS Dirty tracking |
+| P4/Kernel/Cache | no cache maintenance anywhere (no `fence.i` needed after loading user text because it is XIP flash; no DMA in this port) | Unknown | data cache on SRAM? coherence between the two cores' L1 (assumed coherent, atomics + `fence` only) |
+| P4/Kernel/Atomics | A extension present on both cores, LR/SC and AMOs work on SRAM (and PSRAM is not used for locks or kernel data) | Medium | core manual: AMO support in PSRAM/peripheral space is irrelevant here |
+
+Quick consequence list for the first power-on: see docs/P4.md section 7.  The `rv32-test.py` modes `plain/smepmp/aext/imafc/psram/smp` test the portable
+kernel logic on QEMU virt only.
+
+## 7. Storage drivers (pomelo/rv32/stor/src/dev/): written from memory, COMPILE-CHECKED ONLY
+
+Neither file has ever run, on silicon or in a register-level model.  Both are in the `pomelo-stor` crate, which builds for
+riscv32imc/imac/imafc as part of the kernel; that proves only that they type-check.  Nothing in the QEMU test matrix touches them.
+
+| File | Item | Confidence | Note |
+|---|---|---|---|
+| `p4_sdhost.rs` | DesignWare MSHC register offsets (CTRL 0x00 .. CMDR 0x2C, RESP0 0x30, RINTSTS 0x44, STATUS 0x48, FIFOTH 0x4C, DATA 0x200) and the bit positions of CMDR/RINTSTS/STATUS | Low-Medium | from memory of the ESP32/S3 SDMMC host; the P4 may differ |
+| `p4_sdhost.rs` | response words use the SDHCI layout that `sd_proto` expects (register bit n = spec bit n+8, CRC dropped) | Low | ASSUMED; if wrong every R2/R3 decode is wrong |
+| `p4_sdhost.rs` | PIO through the FIFO, no IDMAC; FIFO threshold, byte-count and block-size programming | Low | no DMA descriptors at all |
+| `p4_sdhost.rs` | not handled: base address, clock source/divider tree, system-register enable and reset bits, GPIO matrix routing, card power GPIO, slot delay/phase, 1.8 V switching, tuning | n/a | the caller must hand over a ready, clocked controller |
+| `p4_spiflash.rs` | GP-SPI user-command registers (CMD 0x00, ADDR 0x04, USER 0x10/0x14/0x18, MS_DLEN 0x1C, W0 0x98) and bits (UPDATE 23, USR 24, MOSI 27, MISO 28, DUMMY 29, ADDR 30) | Low-Medium | memory of the C3/C6 `spi2` block; P4 version unchecked |
+| `p4_spiflash.rs` | SPI2 (a second flash chip), NOT the boot flash: the boot flash is behind the cache/XIP and needs IRAM code and a quiesced cache, which is not done here | n/a | writing the boot chip from this driver is not supported and would crash the CPU |
+| `p4_spiflash.rs` | single-line only, at most 64 bytes out per transaction (W0..W15), reads split in 64-byte pieces, no DMA | n/a | limit of the implementation, not of the chip |
+
+Everything else in the storage stack (block layer, PFS, NOR/OTA integration, SD-bus and SD-SPI protocol logic) is tested against
+mocks and the nor-flash simulator, see docs/RV32-STORAGE.md.  A mock only proves the code agrees with the mock's author.

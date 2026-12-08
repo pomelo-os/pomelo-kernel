@@ -74,6 +74,16 @@ pub fn open(t: &mut Task, path: &[u8], flags: usize) -> Result<usize, Errno> {
         _ => 6,
     };
     let cred = t.cred;
+    // ---- storage (BEGIN) ----
+    if let Some(r) = crate::storage::open(t, path, flags) {
+        let fd = r?;
+        return alloc_fd(t, fd).inspect_err(|_| {
+            if let Fd::Stor(s) = fd {
+                crate::storage::close(s)
+            }
+        });
+    }
+    // ---- storage (END) ----
     let denied = |t: &Task| {
         sec::audit(Ev::Denied, t.pid, 1, 0);
         EACCES
@@ -140,6 +150,11 @@ pub fn open(t: &mut Task, path: &[u8], flags: usize) -> Result<usize, Errno> {
 }
 
 pub fn unlink(t: &Task, path: &[u8]) -> Result<(), Errno> {
+    // ---- storage (BEGIN) ----
+    if let Some(r) = crate::storage::unlink(t, path) {
+        return r;
+    }
+    // ---- storage (END) ----
     let name = path.strip_prefix(b"/").unwrap_or(path);
     let mut fs = FS.lock();
     let i = fs.iter().position(|f| f.used && f.name[..name.len().min(16)] == name[..name.len().min(16)] && f.name[name.len().min(16)..].iter().all(|&c| c == 0)).ok_or(ENOENT)?;
@@ -182,6 +197,9 @@ pub fn close_fd(fd: &mut Fd) {
     match core::mem::replace(fd, Fd::None) {
         Fd::PipeR(i) => ipc::pipe_close(i, false),
         Fd::PipeW(i) => ipc::pipe_close(i, true),
+        // ---- storage (BEGIN) ----
+        Fd::Stor(i) => crate::storage::close(i),
+        // ---- storage (END) ----
         _ => {}
     }
 }
@@ -204,6 +222,11 @@ pub fn write(t: &mut Task, n: usize, buf: usize, len: usize) -> Result<usize, Er
     let mut done = 0;
     let mut tmp = [0u8; CHUNK];
     crate::uaccess::check(t, buf, len, crate::pmp::R)?;
+    // ---- storage (BEGIN) ----
+    if let Fd::Stor(s) = fd {
+        return crate::storage::write(t, s, buf, len);
+    }
+    // ---- storage (END) ----
     while done < len {
         let c = (len - done).min(CHUNK);
         crate::uaccess::copy_from_user(t, &mut tmp[..c], buf + done)?;
@@ -254,6 +277,9 @@ pub fn read(t: &mut Task, n: usize, buf: usize, len: usize) -> Result<usize, Err
     let fd = t.fds[n];
     let mut tmp = [0u8; CHUNK];
     match fd {
+        // ---- storage (BEGIN) ----
+        Fd::Stor(s) => crate::storage::read(t, s, buf, len),
+        // ---- storage (END) ----
         Fd::Audit => {
             let mut text: Vec<u8> = Vec::new();
             text.try_reserve(3072).map_err(|_| ENOMEM)?;

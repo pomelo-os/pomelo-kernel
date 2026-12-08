@@ -13,14 +13,26 @@ test = false
 bench = false
 
 [workspace]
+exclude = ["stor"] # storage (pomelo-stor has its own workspace)
 
 [features]
 default = ["chip-qemu-virt"]
 # One chip feature selects chips/<name>.x (memory map) and src/chip/<name>.rs (peripherals).  Another agent adds the ESP ones.
 chip-qemu-virt = []
+# ESP32-P4 (dual-core RV32IMAFC).  UNVERIFIED, compile-only: nothing of it ever ran (docs/P4.md).  Build with --no-default-features.
+chip-p4 = []
+# Two harts (qemu-virt: run QEMU with -smp 2).  Needs the A extension (riscv32imac / riscv32imafc target).  chip-p4 always has two harts.
+smp = []
+# qemu-virt only: a second RAM region (linker region PSRAM) is handed to the heap as the PSRAM arena (docs/P4.md section 5).
+psram-sim = []
 
 [dependencies]
 cred-core = { path = "../../cred-core" }
+# ---- storage (BEGIN) ----
+pomelo-stor = { path = "stor" }
+nor-core = { path = "../../nor-flash/nor-core" }
+nor-part = { path = "../../nor-flash/nor-part" }
+# ---- storage (END) ----
 
 [profile.dev]
 panic = "abort"

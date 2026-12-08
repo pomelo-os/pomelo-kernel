@@ -42,16 +42,36 @@ pub fn hartid() -> usize {
     csr_read!("mhartid")
 }
 
-/// Disable machine interrupts, returning the previous MIE bit (for `irq_restore`).
+/// The calling hart's index; a constant 0 on single-hart chips (no CSR read, same code as before SMP existed).
+#[inline]
+pub fn hart() -> usize {
+    if crate::chip::NUM_HARTS == 1 { 0 } else { hartid() }
+}
+
+/// Disable machine interrupts, returning the previous MIE bit (for `irq_restore`).  This is "enter the kernel critical section":
+/// with several harts it also takes the big kernel lock (recursive, smp.rs), so everything the code under `irq_save` touches
+/// (scheduler tables, pipes, RAM fs, audit ring, rng) is exclusive.  With one hart it is just the interrupt mask.
 #[inline]
 pub fn irq_save() -> usize {
+    let old = irq_save_local();
+    crate::smp::klock_enter();
+    old
+}
+#[inline]
+pub fn irq_restore(saved: usize) {
+    crate::smp::klock_leave();
+    irq_restore_local(saved);
+}
+/// Mask interrupts of this hart only (no kernel lock): for `sync::Spinlock`, which has its own lock word.
+#[inline]
+pub fn irq_save_local() -> usize {
     let old: usize;
     // SAFETY: clears mstatus.MIE only.
     unsafe { asm!("csrrci {0}, mstatus, 8", out(reg) old, options(nostack)) };
     old & MSTATUS_MIE
 }
 #[inline]
-pub fn irq_restore(saved: usize) {
+pub fn irq_restore_local(saved: usize) {
     if saved != 0 {
         // SAFETY: re-enables MIE that was enabled when saved.
         unsafe { asm!("csrsi mstatus, 8", options(nostack)) }

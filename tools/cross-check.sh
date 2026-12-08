@@ -8,7 +8,7 @@ TGT=${TGT:-$ROOT/tgt/cross}
 JOBS=${JOBS:-$(nproc)}
 PROFILE=${PROFILE:-dev}
 TARGETS="riscv32imc-unknown-none-elf riscv32imac-unknown-none-elf riscv32imafc-unknown-none-elf aarch64-unknown-none-softfloat x86_64-unknown-none"
-ALL="bt-hci cred-core emmc-proto fuse-proto i2c-core ir-decode netlimit nmea ntfs-ro pomelofs sd-proto squashfs-ro touch-proto tpm2 wifi-fullmac"
+ALL="bt-hci cred-core emmc-proto fuse-proto h264-dec i2c-core ir-decode jpeg-dec netlimit nmea ntfs-ro pomelofs sd-proto squashfs-ro touch-proto tpm2 wifi-fullmac"
 CRATES=${*:-$ALL}
 OUT=$TGT/results; rm -rf "$OUT"; mkdir -p "$OUT"
 PFLAG=; [ "$PROFILE" = release ] && PFLAG=--release

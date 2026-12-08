@@ -5,12 +5,24 @@
 _start:
         csrw    mie, zero
         csrr    t0, mhartid
-        bnez    t0, park                # SMP plan: secondary harts are released by hart 0 (docs/RV32.md)
+        bnez    t0, secondary           # secondary harts wait for hart 0 (smp.rs); with one hart they just park
         la      sp, __stack_top
         la      t0, trap_entry
         csrw    mtvec, t0
         csrw    mscratch, zero
-        la      t0, __bss_start
+        # .data: load address (flash image) -> run address (RAM).  In-place maps (qemu-virt, or a bootloader that already loaded the
+        # segment at its link address) have LMA == VMA and skip the copy.
+        la      t0, __data_lma
+        la      t1, __data_start
+        la      t2, __data_end
+        beq     t0, t1, 4f
+3:      bgeu    t1, t2, 4f
+        lw      t3, 0(t0)
+        sw      t3, 0(t1)
+        addi    t0, t0, 4
+        addi    t1, t1, 4
+        j       3b
+4:      la      t0, __bss_start
         la      t1, __bss_end
 1:      bgeu    t0, t1, 2f
         sw      zero, 0(t0)
@@ -20,19 +32,84 @@ _start:
 park:   wfi
         j       park
 
+# Secondary hart: wait until hart 0 sets smp_go (and sends the IPI), then take the stack hart 0 prepared and enter secondary_main.
+# With a single-hart kernel smp_go is never set and the hart sleeps forever (the old behaviour).  smp_go is a .bss word: a hart that
+# starts before hart 0 cleared .bss on real hardware could see garbage; QEMU RAM starts zeroed and the P4's second core is held in
+# reset until released (UNVERIFIED, docs/P4.md).
+secondary:
+        li      t0, 8
+        csrw    mie, t0                 # MSIE only (mstatus.MIE stays 0: wfi wakes without trapping)
+1:      la      t0, SMP_GO
+        lw      t1, 0(t0)
+        bnez    t1, 2f
+        wfi
+        j       1b
+2:      fence   rw, rw
+        csrr    t0, mhartid
+        slli    t0, t0, 2
+        la      t1, SMP_SP
+        add     t1, t1, t0
+        lw      sp, 0(t1)
+        la      t0, trap_entry
+        csrw    mtvec, t0
+        csrw    mscratch, zero
+        call    secondary_main
+        j       park
+
         .section .text.trap, "ax"
         .balign 4
         .globl trap_entry
 trap_entry:
         csrrw   sp, mscratch, sp        # from U: sp = task kernel stack top, mscratch = user sp.  from M: sp = 0
         bnez    sp, 1f
-        csrr    sp, mscratch            # from M: sp = interrupted sp (mscratch still holds it)
+        # From M (a kernel thread or the idle loop was interrupted): mscratch holds the interrupted sp and sp is free to use.  The guard
+        # check below needs two temporaries, but t0/t1 belong to the interrupted code and are not saved yet: spill them to a per-hart
+        # slot first (a latent bug of the single-hart version: it used t0/t1 here and then saved the clobbered values in the frame).
+.if {smp}
+        csrr    sp, mhartid
+        bnez    sp, 8f
+        la      sp, trap_spill0
+        j       9f
+8:      la      sp, trap_spill1
+9:
+.else
+        la      sp, trap_spill0
+.endif
+        sw      t0, 0(sp)
+        sw      t1, 4(sp)
+        csrr    sp, mscratch            # sp = interrupted sp (mscratch still holds it)
         # stack guard: boot stack overflowed into its guard (or below)? then the frame store would fault forever
+.if {smp}
+        csrr    t1, mhartid
+        slli    t1, t1, 2
+        la      t0, SMP_GUARD
+        add     t0, t0, t1
+        lw      t0, 0(t0)               # this hart's guard (SMP_GUARD[hart], filled in at boot)
+.else
         la      t0, __stack_guard
+.endif
         sub     t0, sp, t0
         li      t1, 32 + 160
-        bgeu    t0, t1, 1f
+        bgeu    t0, t1, 7f
         la      sp, emerg_stack_top
+.if {smp}
+        csrr    t1, mhartid
+        slli    t1, t1, 9               # 512 bytes of emergency stack per hart
+        sub     sp, sp, t1
+.endif
+7:
+.if {smp}
+        csrr    t1, mhartid
+        bnez    t1, 8f
+        la      t0, trap_spill0
+        j       9f
+8:      la      t0, trap_spill1
+9:
+.else
+        la      t0, trap_spill0
+.endif
+        lw      t1, 4(t0)               # the interrupted code's t0/t1 back
+        lw      t0, 0(t0)
 1:      addi    sp, sp, -144
         sw      x1, 4(sp)
         sw      x3, 12(sp)
@@ -78,6 +155,10 @@ trap_entry:
         call    trap_handler
         .globl  trap_exit
 trap_exit:                               # sp = frame
+.if {fp}
+        mv      a0, sp
+        call    fp_before_return         # FS in the frame is kept only for the task whose registers are in the FPU (fpu.rs)
+.endif
         lw      t0, 128(sp)
         csrw    mstatus, t0
         lw      t1, 0(sp)
@@ -162,7 +243,11 @@ cpu_switch:
 
         .section .bss.emerg, "aw", @nobits
         .balign 16
+trap_spill0:
+        .space 8
+trap_spill1:
+        .space 8
 emerg_stack:
-        .space 512
+        .space 512 * {nharts}
         .globl emerg_stack_top
 emerg_stack_top:

@@ -1,0 +1,8 @@
+[package]
+name = "rv32-sim"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Minimal RV32IM interpreter that counts executed instructions by class (host tool for tools/rv32-bench)"
+[dependencies]
+[workspace]

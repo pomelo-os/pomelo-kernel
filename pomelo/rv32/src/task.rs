@@ -3,7 +3,8 @@
 use crate::pmp::{self, PmpImage};
 use cred_core::caps::Caps;
 
-pub const MAX_TASKS: usize = 12; // including the idle task (slot 0)
+/// Slots 0..NUM_HARTS are the idle tasks (one per hart); 11 more slots for real tasks, as on the single-hart builds.
+pub const MAX_TASKS: usize = 11 + crate::chip::NUM_HARTS;
 pub const MAX_REGIONS: usize = 8;
 pub const NFD: usize = 8;
 pub const KSTACK: usize = 3072;
@@ -89,6 +90,10 @@ pub enum Fd {
     File { ino: u8, pos: u16, flags: u8 },
     PipeR(u8),
     PipeW(u8),
+    // ---- storage (BEGIN) ----
+    /// Open file / raw block device in the storage open table (`storage.rs`).
+    Stor(u8),
+    // ---- storage (END) ----
 }
 
 #[derive(Clone, Copy)]
@@ -116,6 +121,13 @@ pub struct Task {
     pub cred: Cred,
     pub mem: Mem,
     pub fds: [Fd; NFD],
+    /// F extension: save area (allocated on first FP use) and "the FPU holds my registers" (fpu.rs).
+    pub fp: Option<alloc::boxed::Box<crate::fpu::FpRegs>>,
+    pub fp_active: bool,
+    /// Kernel-lock recursion depth this task holds while it is switched out (smp.rs); set to 1 for a fresh task by `new_task`.
+    pub kdepth: u32,
+    /// SMP: another hart asked to kill this task while it was running; it dies at its next kernel entry.
+    pub kill_pending: Option<i32>,
 }
 pub const TASK_FREE: Task = Task {
     state: State::Free,
@@ -133,4 +145,8 @@ pub const TASK_FREE: Task = Task {
     cred: ROOT,
     mem: MEM_NONE,
     fds: [Fd::None; NFD],
+    fp: None,
+    fp_active: false,
+    kdepth: 0,
+    kill_pending: None,
 };

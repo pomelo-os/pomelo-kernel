@@ -5,6 +5,13 @@ use std::{env, fs, path::PathBuf};
 fn main() {
     let dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
+    // rustc does not expose the F extension through cfg(target_feature) (only a/c/m/z*), so derive it from the target name:
+    // riscv32imafc-unknown-none-elf has F (hard-float ABI), riscv32imc/imac do not.  `cfg(pomelo_fpu)` is used by fpu.rs.
+    println!("cargo:rustc-check-cfg=cfg(pomelo_fpu)");
+    let tgt = env::var("TARGET").unwrap_or_default();
+    if tgt.split('-').next().and_then(|a| a.strip_prefix("riscv32")).is_some_and(|ext| ext.contains('f')) {
+        println!("cargo:rustc-cfg=pomelo_fpu");
+    }
     let mut chip = None;
     for (k, _) in env::vars() {
         if let Some(c) = k.strip_prefix("CARGO_FEATURE_CHIP_") {

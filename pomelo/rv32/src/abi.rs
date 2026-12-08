@@ -48,5 +48,38 @@ pub const INFO_INSTRET: usize = 7;
 pub const INFO_PMP_BUDGET: usize = 8; // entries available to one task
 pub const INFO_UCOUNT: usize = 9; // live tasks of the caller's uid
 
+pub const INFO_FPU: usize = 30; // 1 if the kernel was built with F (lazy FP state is saved/restored)
+pub const INFO_HARTS: usize = 31; // number of harts the kernel was built for
+pub const INFO_STACK_REGION: usize = 32; // memory arena holding the caller's stack: 0 SRAM, 1 PSRAM
+pub const INFO_HART: usize = 33; // hart the caller runs on right now
+pub const INFO_FP_ENABLES: usize = 34; // FP-enable traps taken since boot
+pub const INFO_FP_SAVES: usize = 35; // switch-outs that saved dirty FP state
+pub const INFO_FP_CLEAN: usize = 36; // switch-outs of an FP task whose state was clean (no save)
+pub const INFO_FP_ALLOCS: usize = 37; // tasks that ever used FP (save areas allocated)
+pub const INFO_PSRAM_KIB: usize = 38; // size of the PSRAM arena (0 = none)
+pub const INFO_USER_HARTS: usize = 39; // harts that are running a user task at this instant (caller included)
+
 /// Exit status of a task the kernel killed for a fault: -(KILLED_BASE + mcause).
 pub const KILLED_BASE: i32 = 1000;
+
+// ---- storage (BEGIN: pomelo-stor integration; numbers chosen away from 0..=39 so other ports' additions do not collide) ----
+pub const SYS_RENAME: usize = 40; // (old, oldlen, new, newlen): atomic, replaces an existing target; same mount only
+pub const SYS_STORCTL: usize = 41; // (fd, cmd, arg)
+pub const STOR_SEEK: usize = 1; // arg = absolute byte offset (files and raw devices)
+pub const STOR_FSYNC: usize = 2; // flush buffered writes of this fd; raw devices: flush the device
+pub const STOR_ERASE: usize = 3; // raw device: erase `arg` sectors at the current position (root, writable open)
+pub const STOR_SECTOR_SIZE: usize = 4;
+pub const STOR_SECTORS: usize = 5;
+pub const STOR_WP: usize = 6;
+pub const STOR_WEAR_MAX: usize = 7; // NOR: highest erase count of a unit since boot
+pub const STOR_WEAR_MIN: usize = 8;
+pub const INFO_STOR_FLASH_FILES: usize = 200;
+pub const INFO_STOR_FLASH_FREE: usize = 201;
+pub const INFO_STOR_FLASH_ERASES: usize = 202;
+pub const INFO_STOR_SD_FILES: usize = 203;
+pub const INFO_STOR_SD_FREE: usize = 204;
+pub const INFO_STOR_DEVS: usize = 205;
+pub const INFO_STOR_STACK_MAX: usize = 206;
+pub const INFO_STOR_STACK_OP: usize = 207; // per operation (open, read, write, unlink, rename, ctl)
+pub const INFO_STOR_LAST: usize = 212;
+// ---- storage (END) ----

@@ -7,6 +7,24 @@ use crate::csr;
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
 
+/// Number of failed lock attempts (spins) over all locks: the contention test uses it to show that harts really competed.
+#[cfg(target_has_atomic = "32")]
+pub static CONTENDED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Contended spins so far (always 0 without the A extension: there the lock cannot be contended).
+pub fn contended() -> u32 {
+    #[cfg(target_has_atomic = "32")]
+    return CONTENDED.load(core::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(target_has_atomic = "32"))]
+    0
+}
+
+/// How this build implements `Spinlock` (printed in the banner and checked by the harness): selected by `cfg(target_has_atomic = "32")`,
+/// which rustc derives from the `a` target feature.  Compile-time proof below that the two cfgs agree.
+pub const LOCK_KIND: &str = if cfg!(target_has_atomic = "32") { "amo-spinlock" } else { "irq-mask-flag" };
+const _: () = assert!(cfg!(target_has_atomic = "32") == cfg!(target_feature = "a"), "atomics cfg and the A target feature disagree");
+const _: () = assert!(cfg!(target_has_atomic = "32") || crate::chip::NUM_HARTS == 1, "more than one hart needs the A extension (riscv32imac/imafc)");
+
 pub struct Spinlock<T> {
     #[cfg(target_has_atomic = "32")]
     locked: core::sync::atomic::AtomicU32,
@@ -33,12 +51,13 @@ impl<T> Spinlock<T> {
     #[inline]
     #[track_caller]
     pub fn lock(&self) -> SpinGuard<'_, T> {
-        let saved = csr::irq_save();
+        let saved = csr::irq_save_local();
         #[cfg(target_has_atomic = "32")]
         {
             use core::sync::atomic::Ordering;
             let me = csr::hartid() as u32 + 1;
             while self.locked.compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed).is_err() {
+                CONTENDED.fetch_add(1, Ordering::Relaxed);
                 if self.locked.load(Ordering::Relaxed) == me {
                     panic!("spinlock: re-entrant lock {:p} (now at {})", self, core::panic::Location::caller());
                 }
@@ -53,6 +72,14 @@ impl<T> Spinlock<T> {
             self.locked.set(true);
         }
         SpinGuard { lock: self, saved }
+    }
+
+    /// Is the lock word set (test aid).
+    pub fn is_locked(&self) -> bool {
+        #[cfg(target_has_atomic = "32")]
+        return self.locked.load(core::sync::atomic::Ordering::Relaxed) != 0;
+        #[cfg(not(target_has_atomic = "32"))]
+        self.locked.get()
     }
 
     /// Release the lock if held (the holder faulted and will never run again): panic path only.
@@ -90,6 +117,6 @@ impl<T> Drop for SpinGuard<'_, T> {
         self.lock.locked.store(0, core::sync::atomic::Ordering::Release);
         #[cfg(not(target_has_atomic = "32"))]
         self.lock.locked.set(false);
-        csr::irq_restore(self.saved);
+        csr::irq_restore_local(self.saved);
     }
 }
