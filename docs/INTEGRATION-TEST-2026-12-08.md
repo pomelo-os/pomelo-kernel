@@ -15,7 +15,7 @@ x86 核心 (pomelo/src): 這次改了 6 個檔案, `./build-kernel.sh` 編譯通
 - syscall/mod.rs, syscall/mempolicy.rs: move_pages (只查詢, 不搬頁)。
 - fs/sysfs.rs, fs/procfs.rs: /sys/kernel/mm/transparent_hugepage/{enabled,...} (預設 madvise), AnonHugePages (固定 0)。
 這個打包沒有 x86 測試套件和 initramfs 建置器, 所以沒有改動前後的通過數、洩漏檢查、開機時間。請在完整環境:
-1. 先用 pomelo-src 內的 baseline (BASELINE.sha256 / baseline-src.tar.zst) 跑基準, 再跑這個版本, 比較通過數、頁框/堆積洩漏、`starting /init` 時間 (改動不應增加約 1% 以上)。
+1. 先用改動前的版本 (git 歷史中本次改動之前的 commit) 跑基準, 再跑這個版本, 比較通過數、頁框/堆積洩漏、`starting /init` 時間 (改動不應增加約 1% 以上)。
 2. 把 pomelo/user-tests/ 下三個 C 程式 (靜態編譯) 放進客體執行:
    - thp_madvise_test.c: 26 項檢查。原生 Linux 通過 26/0, Pomelo 上沒跑過。
    - gemvbench.c: Q4 類 GEMV 頻寬代理 (不是 token/s)。

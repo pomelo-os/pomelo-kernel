@@ -11,7 +11,6 @@ fail() { echo "build-kernel: $*" >&2; exit 1; }
 
 for t in rustc cargo sha256sum size; do command -v $t >/dev/null || fail "missing tool: $t"; done
 [ $PACKAGE = 1 ] && for t in objcopy; do command -v $t >/dev/null || fail "missing tool: $t (binutils)"; done
-cat "$HERE/SNAPSHOT" 2>/dev/null | sed -n 1p
 rustc -vV | sed -n '1,2p;/^release/p'
 rustc --print target-list | grep -qx x86_64-unknown-none || fail "rustc knows no x86_64-unknown-none"
 SYSROOT=$(rustc --print sysroot)

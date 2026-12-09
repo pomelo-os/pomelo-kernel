@@ -11,7 +11,6 @@ PACKAGE=0; [ "${1:-}" = "--package" ] && PACKAGE=1
 fail() { echo "build-arm64: $*" >&2; exit 1; }
 T=aarch64-unknown-none-softfloat
 for t in rustc cargo sha256sum size python3 cc; do command -v $t >/dev/null || fail "missing tool: $t"; done
-cat "$HERE/SNAPSHOT" 2>/dev/null | sed -n 1p
 rustc -vV | sed -n '1,2p;/^release/p'
 rustc --print target-list | grep -qx $T || fail "rustc knows no $T"
 SYSROOT=$(rustc --print sysroot)

@@ -5,8 +5,7 @@ Replaces the x86-only bundle pomelo-src-build-2026-12-07.tar.zst. One tree, two 
 ## Layout / 目錄
 ```
 pomelo-src/
-  BUILD.md  SNAPSHOT  build-kernel.sh (x86)  build-arm64.sh  build-all.sh  make-pi-image.sh  run-arm64-tests.sh
-  make-patch.sh  apply-patch.sh   BASELINE.sha256 (sha256 of every source file, 520 files)   baseline-src.tar.zst (pristine copy of them)
+  BUILD.md  build-kernel.sh (x86)  build-arm64.sh  build-all.sh  make-pi-image.sh  run-arm64-tests.sh
   .cargo/config.toml     crates.io -> ./vendor (x86 only needs it; the arm64 crates have NO dependencies)
   vendor/                cargo vendor of the x86 kernel's dependencies (18 crates, 8.5 MB). arm64: nothing to vendor (see below)
   initramfs/             x86 initramfs.cpio (slim, 10.8 MB, FROZEN) + font8x16.bin + SHA256SUMS  -> embedded by include_bytes! in the x86 kernel
@@ -83,18 +82,9 @@ The prebuilt package (pomelo-arm64-prebuilt-*.tar.gz) has a firmware-less SD ima
   Use the baseline variant shipped beside it (llama-server-baseline, 0 unsupported). Pi 5 / A76 may use dotprod.
 * Not in this bundle, needs the 76 GB host tree / network / toolchains: full 233 MB x86 initramfs, arm64 userland (busybox, bash, desktop, Windows layer, AI service), GRUB images, models.
 
-## Merging changes back / 合併回主樹
-Baseline = BASELINE.sha256 (520 source files: the 10 crates incl. pomelo/arm64, pomelo/tools subset, pomelo/scripts).
-1. On the second machine: `./make-patch.sh /path/to/edited/pomelo-src [OUTDIR]` -> OUTDIR/{changes.patch, files.txt, parts/N.diff}. Binary changes are reported, not diffed. New dependencies: `cargo vendor` + Cargo.lock by hand.
-2. On the main machine: `./apply-patch.sh --dry-run OUTDIR <LIVE_ROOT>`, then without --dry-run. Live file still equal to baseline (M/D) or absent (A) -> ok; otherwise `CONFLICT`, nothing is written (exit 1).
-   `--partial` applies only conflict-free files; merge the rest by hand from OUTDIR/parts/N.diff. Scripts never overwrite and never commit.
-   The live tree is changing (other agents edit src/fs/fuse.rs, src/net/*, arm64/ ...): expect CONFLICT for those files if the second machine touches them.
-
----
 ## 繁體中文摘要
 * 一個包同時含 x86_64 與 aarch64（arm64）核心；解開後 `./build-all.sh --package`（離線）。單獨建置：`./build-kernel.sh`（x86）、`./build-arm64.sh`（arm64，約 25 秒，產生 out/arm64/Image 與 kernel8.img）。
 * 需要：Rust stable 1.99.0、目標 x86_64-unknown-none 與 aarch64-unknown-none-softfloat（測試程式另需 aarch64-unknown-linux-musl）、binutils、python3、zstd、patch。不需 gcc、nightly。arm64 核心沒有任何 crates.io 相依，所以沒有 arm64 vendor 目錄，也沒有內嵌預建檔。
 * 測試僅用 QEMU（virt、raspi3b、-cpu cortex-a53）：`./run-arm64-tests.sh virt|a53|pi`。從未在實體硬體上執行。
 * 樹莓派：韌體（Broadcom）不在任何交付檔內；以 pomelo/tools/arm64-pi-fetch.sh 下載（已固定 tag 1.20260915 與 sha256，見上）。預建包內的 SD 映像不含韌體，需把 6 個檔案複製進第一分割區。
 * 固定/過期：x86 精簡 initramfs；Pi 映像的 initramfs（2026-12-04 的使用者空間）；其中 llama-server 為 dotprod/LSE 版本，在 Cortex-A53 上會 SIGILL，請改用隨附的 baseline 版。
-* 合併：第二台機器 `make-patch.sh 編輯後目錄`；主機 `apply-patch.sh --dry-run 差異目錄 <LIVE_ROOT>`。主樹該檔若自快照後已被改動則列為 CONFLICT，完全不寫入；`--partial` 只套用無衝突檔案。
