@@ -27,7 +27,7 @@ pub static DISABLED: core::sync::atomic::AtomicBool = core::sync::atomic::Atomic
 /// `fastoff=MASK` (decimal) turns single fast paths off, for bisecting: bit i = the i-th entry of `LIST`, bit 63 = the
 /// page-fault path.
 pub static OFF: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-const LIST: [u64; 30] = [0, 1, 24, 39, 96, 102, 104, 107, 108, 110, 111, 186, 201, 202, 228, 5, 8, 17, 18, 3, 63, 229, 97, 118, 120, 121, 124, 218, 95, 273];
+const LIST: [u64; 36] = [0, 1, 24, 39, 96, 102, 104, 107, 108, 110, 111, 186, 201, 202, 228, 5, 8, 17, 18, 3, 63, 229, 97, 118, 120, 121, 124, 218, 95, 273, 309, 318, 99, 115, 100, 98];
 
 fn off(nr: u64) -> bool {
     LIST.iter().position(|&n| n == nr).is_some_and(|i| OFF.load(Ordering::Relaxed) & (1 << i) != 0)
@@ -36,7 +36,7 @@ fn off(nr: u64) -> bool {
 /// Does system call `nr` have a lock-free implementation?
 pub const fn bkl_free(nr: u64) -> bool {
     matches!(nr, 0 | 1 | 3 | 5 | 8 | 17 | 18 | 39 | 96 | 102 | 104 | 107 | 108 | 110 | 111 | 24 | 186 | 201 | 202 | 228
-            | 63 | 229 | 97 | 118 | 120 | 121 | 124 | 218 | 95 | 273)
+            | 63 | 229 | 97 | 118 | 120 | 121 | 124 | 218 | 95 | 273 | 309 | 318 | 99 | 115 | 100 | 98)
 }
 
 /// Try to run the system call in `tf.rax` without the big lock.  True = done (the frame is ready to return to user
@@ -211,6 +211,78 @@ fn run(me: &Arc<Thread>, tf: &TrapFrame) -> Option<u64> {
         95 => Some(p.umask.swap(a0 as u32 & 0o777, Ordering::Relaxed) as u64),
         // set_robust_list: accepted and ignored by the normal path too.
         273 => Some(0),
+        // getcpu: the CPU id of the calling CPU (interrupts are off, so it cannot change under us).  The node pointer needs the
+        // NUMA table (built lazily from ACPI under its own lock, with allocation): left to the normal path.
+        309 => {
+            if a1 != 0 {
+                return None;
+            }
+            if a0 != 0 && !user_out(me, a0, &(crate::arch::gdt::cpu_id() as u32).to_le_bytes()) {
+                return None;
+            }
+            Some(0)
+        }
+        // getrandom: up to 256 bytes (one chunk of the normal path) from the generator behind its own leaf spinlock.  The destination
+        // is checked present+writable first (under the shared address-space guard), so nothing is drawn or stored for a bad buffer.
+        318 => {
+            let len = a1 as usize;
+            if len == 0 || len > 256 {
+                return None;
+            }
+            let guard = p.mm.read();
+            let mm = guard.as_ref()?;
+            if !mm.present(a0, len, true) {
+                return None;
+            }
+            let mut tmp = [0u8; 256];
+            crate::rng::fill(&mut tmp[..len]);
+            let ok = mm.copy_out_present(a0, &tmp[..len]);
+            debug_assert!(ok);
+            tmp.fill(0);
+            Some(len as u64)
+        }
+        // sysinfo: `FRAMES` and `TABLE` (each held for a few instructions, never across anything that waits) plus atomics.
+        99 => user_out(me, a0, &super::sysinfo_bytes()).then_some(0),
+        // getgroups: snapshot of the supplementary list (at most 32 entries, on the stack: no allocation here) under the `cred` lock.
+        115 => {
+            let mut ids = [0u32; 32];
+            let n = {
+                let c = p.cred.lock();
+                if c.groups.len() > ids.len() {
+                    return None;
+                }
+                ids[..c.groups.len()].copy_from_slice(&c.groups);
+                c.groups.len()
+            };
+            if a0 == 0 {
+                return Some(n as u64);
+            }
+            // size too small (EINVAL) or an empty list with a pointer to validate: the normal path.
+            if (a0 as usize) < n || n == 0 {
+                return None;
+            }
+            let mut raw = [0u8; 128];
+            for (i, g) in ids[..n].iter().enumerate() {
+                raw[i * 4..i * 4 + 4].copy_from_slice(&g.to_le_bytes());
+            }
+            user_out(me, a1, &raw[..n * 4]).then_some(n as u64)
+        }
+        // times: `rusage` (atomics, `mm` read) and the `children` leaf lock; the tick counter is the return value.
+        100 => {
+            if a0 != 0 && !user_out(me, a0, &super::prio::times_bytes(p)) {
+                return None;
+            }
+            Some(pic::ticks())
+        }
+        // getrusage: self / thread / children; another `who` (EINVAL) or a bad buffer goes to the normal path.
+        98 => {
+            let usage = match a0 as u32 as i32 {
+                0 | 1 => p.rusage(),
+                -1 => *p.children.lock(),
+                _ => return None,
+            };
+            user_out(me, a1, &usage.to_bytes()).then_some(0)
+        }
         0 => read(me, a0, a1, a2),
         1 => write(me, a0, a1, a2),
         17 => pread(me, a0, a1, a2, tf.r10),
