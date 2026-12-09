@@ -44,7 +44,7 @@ Dates are the dates the work was merged into this tree. Verified = re-run by the
 * ARM64 drivers: WiFi (incl. 5 GHz channels), Bluetooth HCI, touch, GPS (NMEA), NTFS read-only, FUSE/sshfs, IR decode, eMMC, SD, I2C, as protocol crates plus kernel glue and tests.
 * ARM64 security: capability model (`cred-core`), audit ring, mount flags, rlimits, network DoS limits (`netlimit`: SYN cookies, RFC 5961, ARP/ICMP limits), PAN/BTI/PAC for user space, init protection, ChaCha20 DRBG.
 * RISC-V no-MMU RV32 kernel (PMP isolation), `esp32/` chip support crates, `nor-flash/` (SPI-NOR, power-fail-safe log, OTA).
-* Build and test infrastructure: `build-arm64.sh`, `run-arm64-tests.sh`, `build-rv32.sh`, `run-rv32-tests.sh`, `make-patch.sh`, `apply-patch.sh`, `tools/cross-check.sh`.
+* Build and test infrastructure: `build-arm64.sh`, `run-arm64-tests.sh`, `build-rv32.sh`, `run-rv32-tests.sh`, `tools/cross-check.sh`.
 
 ## Earlier
 
