@@ -147,3 +147,45 @@ Per wake-up operation the RUNQ wait is about 20-100 cycles against 4000+ cycles 
 What does show up is that throughput does not scale: ops/s per phase at smp 16 is the same or lower than at smp 1 (condvar 600 k/s vs 730 k/s, pipe 404 k/s vs 720 k/s, barrier 375 k/s vs 840 k/s), i.e. the cost is cross-CPU wake-up itself (reschedule IPIs = VM exits under KVM, idle CPUs entering/leaving halt, the BKL that `schedule()` and the idle loop take), not the run-queue lock.  This was not decomposed further here.
 
 Conclusion: per-CPU run queues would not pay off now, and they would have to re-implement the weighted-fair `vr` / `MIN_VR` / `cpu_start_vr` ordering and affinity / `pm_may_run` selection across queues.  No scheduler code was changed and no kernel command-line switch was added.  Unverified: real hardware (QEMU/KVM guest only; a real machine has cheaper IPIs and a different cache-line transfer cost), workloads with very long run queues.
+
+## 10. Why paired sleep/wake workloads do not scale to 16 CPUs, and a lock-free `FUTEX_WAIT` check that did not help (no code change)
+Question: after section 9 ruled out the `RUNQ` lock, where does the time go when many independent thread pairs block and wake each other (condvar, futex, pipe) on 16 CPUs?
+
+Method.  Same QEMU/KVM host (`-cpu host`, TSC 2.5 GHz), same guest program as section 9 (`wk`: condvar, futex, pipe, ring, barrier; 2 s per phase; N threads at `-smp N`), kernel `--features bklprof`; `/proc/pomelo_bklprof` read before and after every phase (kept in memory, printed at the end so the console write does not hold the lock during a phase).  For comparison the same binary ran as init of a stock Ubuntu 6.8.0-155 guest kernel on the same host.  Throughput numbers are medians of 3 runs; the BKL tables are single runs.
+
+### 10.1 Pomelo against Linux (k ops/s, median of 3)
+| phase | smp | Linux | Pomelo | Pomelo / Linux |
+|---|---|---|---|---|
+| ring (serial token) | 4 | 105 | 256 | 2.4 |
+| ring | 16 | 107 | 255 | 2.4 |
+| barrier | 4 / 16 | 121 / 150 | 506 / 451 | 4.2 / 3.0 |
+| condvar (pairs) | 4 / 16 | 219 / 929 | 684 / 713 | 3.1 / 0.77 |
+| futex (pairs) | 4 / 16 | 223 / 993 | 729 / 806 | 3.3 / 0.81 |
+| pipe (pairs) | 4 / 16 | 205 / 866 | 463 / 471 | 2.3 / 0.54 |
+At smp 1 Pomelo is 2.9-3.9 times faster than Linux in every phase.  One cross-CPU hand-off (ring) costs about 3.9 us on Pomelo and 9.5 us on Linux, so the wake-up latency itself is not the problem.  The problem is the pair phases: Linux goes from smp 4 to smp 16 by about 4x (condvar 219 k -> 929 k), Pomelo stays flat (684 k -> 713 k).  The Linux guest is a stock distribution kernel with its mitigations, so the factor in Pomelo's favour at low CPU counts is not a pure design advantage.
+
+### 10.2 What the big lock does at smp 16 (one run per phase)
+| phase | BKL acquisitions | hold, % of wall time | CPUs waiting (sum of wait / wall) | main key | avg hold / avg wait (cycles) |
+|---|---|---|---|---|---|
+| condvar | 1.43 M | 54 | 14.3 | futex | 1819 / 50502 |
+| futex | 1.58 M | 57 | 14.6 | futex | 1746 / 46693 |
+| pipe | 0.94 M | 74 | 14.1 | read | 3859 / 75963 |
+| ring | 0.75 M | 74 | 13.6 | futex + idle/sched | 6868 / 91911 |
+| barrier | 1.68 M | 60 | 14.7 | futex | 1745 / 43924 |
+Every operation costs one acquisition: `FUTEX_WAKE` and the pipe `write` are already lock-free, the sleeping side (`FUTEX_WAIT`, a `read` that blocks) takes the lock.  At smp 4 the hold share is the same (56-77 %) but only 2.2-2.9 CPUs wait, with 8.8 k-15 k cycles per wait.  The hold is only 54-74 % of the wall time while 14 CPUs wait, so the hand-over of the lock between CPUs costs time as well; that part was not separated.
+
+Where a sleeping `FUTEX_WAIT` spends its hold (temporary instrumentation, averages over the whole run, cycles):
+| stage | smp 1 | smp 16 |
+|---|---|---|
+| key, user-word read, queueing (`futex::wait` up to `block`) | 326 | 1783 |
+| `block` -> `schedule` | 29 | 39 |
+| `schedule`: run-queue operations | 279 | 1467 |
+| `switch_in` (CR3, MSRs, xsave) | 778 | 1807 |
+| total | 1412 | 5096 |
+The same code is 3.6 times slower at smp 16; cache lines moving between CPUs and allocator/run-queue contention are the likely cause, not measured separately.
+
+### 10.3 A lock-free `FUTEX_WAIT` check: tried, measured, dropped
+Of 5.21 M `FUTEX_WAIT` calls under the lock in one run, 4.69 M (90 %) returned `EAGAIN` and 0.52 M slept; `FUTEX_WAKE` never took the lock.  It looked like waste, so a fast path was written (private futex, no timeout, aligned, page present: read the word under the shared `mm` lock and return `EAGAIN` without the big lock when it differs).  Result: the fast path answered `EAGAIN` 4243 times and found the word still equal 4.89 M times; the locked path then returned `EAGAIN` 4.38 M times.  The word changes while the thread waits (about 20 us) for the lock: the `EAGAIN` is a consequence of the queue, not an independent cost.  A/B throughput (plain build, 3 runs, k ops/s, smp 16): condvar 648 -> 628, futex 744 -> 674, pipe 473 -> 467, ring 255 -> 245, barrier 444 -> 430; at smp 4 within +-7 %.  No gain, so nothing was committed.
+
+### 10.4 Conclusion
+The limit is that a thread that goes to sleep takes the big lock to queue itself and to switch out (`futex::wait`, `block`, `schedule`, `switch_in`, idle loop).  Scaling past about 4 CPUs for blocking wake-up pairs needs that path to run without the big lock, which means the scheduler entry points and the idle loop can no longer assume it is held.  Not done; not measured on real hardware; one run per BKL table.
