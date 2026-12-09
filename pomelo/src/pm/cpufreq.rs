@@ -221,6 +221,11 @@ fn changed() {
     GEN.fetch_add(1, Ordering::AcqRel);
 }
 
+/// Could `poll` do anything at all?  (False = it returns at once; read-only, for callers that skip it.)
+pub fn poll_pending() -> bool {
+    ACTIVE.load(Ordering::Acquire) && GEN.load(Ordering::Acquire) != 0
+}
+
 /// Called by every CPU on its own, from idle exit and timer preemption: apply pending settings and run the
 /// load governor.  Cheap when nothing is configured.
 pub fn poll(cpu_id: usize) {

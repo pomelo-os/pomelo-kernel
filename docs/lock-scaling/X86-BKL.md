@@ -63,3 +63,45 @@ Not added: a boot selftest (the fast path needs a user thread context; a kernel-
 * TCG smoke boot with -smp 1, 2, 4 reaches `starting /init` and the emergency shell.
 * A freestanding static test (no libc, gcc -nostdlib, 4 threads via clone; source not committed to the tree) was appended to a *copy* of the frozen initramfs, built into a throwaway kernel and run with `init=/ftest` on -smp 1/2/4: it hammers all 10 calls 3000x per thread, checks values against slow-path equivalents (prlimit64 for getrlimit, getuid family for getres*, getpgid(pid), gettid) and the EFAULT/EINVAL cases.  Result `FTEST OK` on all three.  With `diag=1`, `/proc/pomelo_syscalls` showed calls_lockfree counts (e.g. nr 97: 12000 lock-free, 48000 locked = the error cases) so the fast path was really taken.
 * Not verified: any performance, KVM behaviour, the user-land test suite, seccomp/NT/Darwin personalities with the new calls (they are declined by the existing guards, by reading).
+
+## 8. Local timer tick without the big lock (`task::tick_quiet`, `tickfast=0` to switch it off)
+Measured with QEMU/KVM (AMD EPYC host, `-cpu host`), kernel built with `--features bklprof`, workload `ftest` (N threads, 2 s per phase: fast getpid/gettid, stat, open/close, mmap/munmap, pipe, cpu loop, mix = half cpu threads + half stat threads).  Phase deltas of `/proc/pomelo_bklprof`; cycles are TSC (2.5 GHz).
+
+### 8.1 What the profile says (before the change)
+* Hold time is almost entirely the system calls themselves: with 4..16 threads stat (262) holds 4.2-4.3 G cycles of a 2 s phase (7.4 K cycles per call), open+close 3.9 G, mmap+munmap 4.5-4.8 G; the lock is saturated and every other syscall waits for the sum of the others (stat wait 15 G at smp 4, 35 G at smp 8, 74 G at smp 16 = about N-1 holders ahead).  Ticks are not the cause of syscall waiting.
+* Vector 32 (the global tick on CPU 0, `on_tick`): 250-480 calls per phase, 55-60 M cycles hold per phase = 0.9-1.4 % of the hold time, avg 0.2 M cycles (88 us) per tick, independent of the CPU count.  An instrumented run (smp 1) split it: `tty::poll_input` 30 us, `net::poll` 45 us, `devhost/devreg::on_tick` + iommu/stall checks 83 us per tick (the THREADS scan for sleepers 0.2 us, waking 0.02 us).  These are device polls (port/MMIO accesses, VM exits under QEMU); they must keep running under the big lock, so nothing was changed there.  The 57 M-cycle `hold_max` (23 ms) is a single boot-time tick (constant in every phase of every run).
+* Vector 240 (per-CPU local APIC timer, `smp::timer_irq` only counts): 100 Hz per CPU, 7 K cycles (3 us) per tick, hold 0.2-0.7 % of the total, but the tick has to queue like a syscall: its wait is 31 M (stat, smp 4), 171 M (stat, smp 8), 1.8 G (mmap, smp 8), 14.5 G (mmap, smp 16) cycles per phase, i.e. a CPU that runs user code (a pure compute thread) loses its time in the queue 100 times a second although the tick does nothing (empty run queue: `schedule` picks the thread that was already running).
+* Not a tick effect, but it distorts the numbers: the profile dump printed to the console after each phase holds the lock for 0.4-0.7 s (key 1, write), so the vector-32 tick shows a 1.5-1.7 G wait in the phase after each dump.  Compare per-phase hold, not those waits.
+* Idle/scheduler key 767: 35 calls per run, negligible.
+
+### 8.2 The change
+`trap_handler` (arch/trap.rs): a vector 240 interrupt taken in user mode calls `task::tick_quiet` before it takes the big lock.  If the tick would have been a no-op under the lock it is served lock-free (count, `apic::dispatch(240)` = counter + EOI, return to user mode without `bkl::lock`).  Otherwise nothing has happened and the normal path runs unchanged.  The vector 32 tick, the reschedule IPI (241), the one-shot timer vector, device IRQs, kernel-mode interrupts and every driver handler keep taking the lock exactly as before; no driver file was touched.
+
+Conditions (all must hold, read on this CPU at the time of the tick; any failed `try_lock` means "full path"):
+1. `tickfast=0` / `nofast` not given (`TICK_QUIET_OFF`).
+2. `RESCHED[cpu]` false: no reschedule IPI is on its way (the full path clears it in `schedule`; a waker that saw it set sent no IPI).
+3. `PM_ONLY == 0`: no system-sleep freeze, which relies on the next tick pushing every other thread off its CPU.
+4. `cpufreq::poll_pending()` false (new read-only helper: governor never configured; `cpufreq::poll` returns at once then) and `ramfs::writeback_due()` false (new read-only helper: the 500-tick interval of `maybe_writeback`, which does disk I/O, has not elapsed; one tick per 5 s per CPU thus still takes the full path).
+5. The running thread (`cur`) is Runnable, allowed on this CPU, and `RUNQ` and `DEAD` are empty.  `schedule` would then re-queue the thread, pop it again and take its `Arc::ptr_eq` branch, whose effects we repeat: `advance_min_vr` (the scheduler clock; factored out of `pop_runnable` and shared; skipping it made new threads start ahead of old ones: a first version without it starved the main thread of ftest for 0.68 s), `sched::cpu_enter`, `nivcsw += 1` (kept so that `ru_nivcsw` is unchanged).  `account_slice` was already done by `account_user_tick`, which runs before.
+6. `signal::fast_return_ok` (the check the lock-free system calls use before returning without the lock): no pending/unblocked signal, not stopped, no exit order, no saved mask, sane frame.  A signal posted later is picked up at the next entry like before (the old path also checked only once, under the lock).
+
+### 8.3 Locks and order
+`tick_quiet` runs with interrupts off and without the big lock.  It takes only leaf spinlocks, never nested, never while waiting for the big lock: `cur[cpu]` (try), `RUNQ` (try), `DEAD` (try), `Thread::state` (try), `Thread::mask` (inside `fast_return_ok`).  The old path took the same locks inside `schedule` from the same interrupt context, so no new interrupt-time lock use appears.  Order (documented rule): big lock > spinlocks; this path takes no big lock, so it cannot invert.  Data it reads without the big lock (atomics: `RESCHED`, `PM_ONLY`, `vr`, `nice`, `policy`, `on_since`, `MIN_VR`, `CpuStat`) are the ones `account_user_tick` and the lock-free futex/sched_yield paths already use without it.  Wake-up race: a thread made runnable after the `RUNQ` test finds `RESCHED[cpu]` false and sends vector 241, which always takes the big lock; the worst case is the same as in the old path (the tick that ran just before the wake).
+
+### 8.4 Measurements (medians of 3 runs, same binary, `tickfast=0` vs default; ops/s; wait = sum of all CPUs' wait cycles per phase from the profiler)
+| smp | phase | ops/s off | ops/s on | vec-240 tick wait off -> on (M cycles) |
+|---|---|---|---|---|
+| 4 | stat | 277548 | 281121 | 31.3 -> 0.4 |
+| 4 | open | 235035 | 235104 | 20.1 -> 0.0 |
+| 4 | mmap | 24881 | 25013 | 153.3 -> 0.4 |
+| 4 | pipe | 783563 | 771421 | 1.9 -> 0.2 |
+| 4 | cpu | 120121 | 119947 | 2.0 -> 0.5 |
+| 4 | mix (cpu threads / stat threads) | 59269 / 292993 | 60098 / 297421 | 10.8 -> 0.4 |
+| 8 | stat | 272155 | 275068 | 171.2 -> 0.6 |
+| 8 | open | 226528 | 227453 | 109.4 -> 1.1 |
+| 8 | mmap | 12068 | 12110 | 1838.3 -> 9.9 |
+| 8 | pipe | 714175 | 716869 | 5.0 -> 0.7 |
+| 8 | cpu | 240814 | 241745 | 5.2 -> 0.8 |
+| 8 | mix (cpu threads / stat threads) | 119452 / 260520 | 120255 / 262573 | 84.9 -> 0.5 |
+At smp 1 there is no local timer (only vector 32): identical (stat 1037653 / 1039714, cpu 30217 / 30226).  The big lock hold of vector 240 drops from 8-24 M to under 1 M cycles per phase (about 1000-2800 acquisitions per phase removed).  Honest summary: the throughput gain is within run-to-run noise (+0.3 % to +1.4 %; pipe at smp 4 -1.6 %, same noise); the real effect is that a CPU in user mode is no longer stalled by the queue for each tick (up to 2.4 M cycles = 1 ms per tick at smp 16 under mmap load).  A bigger win for ticks would need the device polls in `on_tick` off the big lock, which is driver work and was not attempted.
+Checks (smp 1, 4, 8, on and off): all ftest phases complete, `no leaks`, `uptime N ticks (100 Hz)` (about 2300-2390 ticks for the whole run, same with the switch off), `nanosleep(5ms)` x100 with N-1 spinning threads: avg 5.02-5.2 ms, max 5.0-6.0 ms (same as off), 10 ms `ITIMER_REAL` delivered to a spinning thread: 50 SIGALRM in 0.50 s (same as off), boot reaches `starting /init` at -smp 4.  Not verified: real hardware (APIC timer behaviour, cpufreq/ACPI platforms, NUMA), other personalities, more than 16 CPUs, long soak.

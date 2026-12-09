@@ -704,6 +704,10 @@ extern "C" fn trap_handler(tf: &mut TrapFrame) {
     if user && matches!(tf.vector, 32 | 240) {
         task::account_user_tick();
     }
+    // The per-CPU timer tick that finds nothing to do (empty run queue, no signal, no deferred work) needs no big lock.
+    if user && tf.vector == 240 && apic::active() && task::tick_quiet(tf) {
+        return;
+    }
     // A fault on a missing anonymous page is resolved under the shared side of the address-space lock alone.
     if tf.vector == 14 && user && crate::syscall::fast::page_fault(tf) {
         return;

@@ -804,16 +804,13 @@ fn runq_has_for(cpu: usize) -> bool {
     RUNQ.lock().values().any(|t| t.affinity.test(cpu) && pm_may_run(t))
 }
 
-/// The queued thread with the smallest virtual runtime that may run on `cpu`.
-fn pop_runnable(cpu: usize) -> Option<Arc<Thread>> {
-    let mut q = RUNQ.lock();
-    let key = *q.iter().find(|(_, t)| t.affinity.test(cpu) && pm_may_run(t))?.0;
-    if sched::fair()
-        && let Some((&(v, _), _)) = q.iter().next()
-        && v > sched::MIN_VR.load(Ordering::Relaxed)
-    {
-        // The clock may only advance to the smallest virtual runtime among everything runnable *and running*: a sleeper
-        // is placed relative to it, and must not be put behind threads that run on other CPUs with less.
+/// A pick on `cpu` saw `v` as the smallest virtual runtime in the queue: advance the scheduler clock.  The clock may only
+/// advance to the smallest virtual runtime among everything runnable *and running*: a sleeper is placed relative to it,
+/// and must not be put behind threads that run on other CPUs with less.  (Shared by `pop_runnable` and `tick_quiet`:
+/// threads created or woken later are seeded from this clock, so a tick that skips it would let it fall behind and
+/// start new threads ahead of the old ones.)
+fn advance_min_vr(cpu: usize, v: u64) {
+    if v > sched::MIN_VR.load(Ordering::Relaxed) {
         let mut m = v;
         for c in (0..smp::online()).filter(|&c| c != cpu) {
             if let Some(cv) = sched::cpu_start_vr(c) {
@@ -821,6 +818,17 @@ fn pop_runnable(cpu: usize) -> Option<Arc<Thread>> {
             }
         }
         sched::note_min_vr(m);
+    }
+}
+
+/// The queued thread with the smallest virtual runtime that may run on `cpu`.
+fn pop_runnable(cpu: usize) -> Option<Arc<Thread>> {
+    let mut q = RUNQ.lock();
+    let key = *q.iter().find(|(_, t)| t.affinity.test(cpu) && pm_may_run(t))?.0;
+    if sched::fair()
+        && let Some((&(v, _), _)) = q.iter().next()
+    {
+        advance_min_vr(cpu, v);
     }
     let t = q.remove(&key)?;
     t.queued.store(false, Ordering::Release);
@@ -1299,6 +1307,59 @@ pub fn account_user_tick() {
         let s = &sched::CPUS[gdt::cpu_id()];
         if t.nice.load(Ordering::Relaxed) > 0 { &s.nice } else { &s.user }.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// `tickfast=0` on the kernel command line (or `nofast`) switches `tick_quiet` off: every local timer tick that hits
+/// user code then takes the big kernel lock and runs `preempt`, as before.
+pub static TICK_QUIET_OFF: AtomicBool = AtomicBool::new(false);
+/// Ticks served by `tick_quiet` (profiling/diagnostics only).
+pub static TICK_QUIET_N: AtomicU64 = AtomicU64::new(0);
+
+/// A local-APIC timer tick (vector 240) hit user code.  If `preempt` would be a no-op, serve it without the big kernel
+/// lock: returns true when the tick has been counted, acknowledged and the frame is ready for `iretq`.  False = nothing
+/// was done (no side effect except `signal::fast_return_ok` sanitising the saved flags, which `return_to_user` does
+/// too), take the normal path.
+///
+/// `preempt` = `cpufreq::poll` + `ramfs::maybe_writeback` + `schedule`, followed by the signal check of `return_to_user`.
+/// All of them are provably idle when, on this CPU, right now:
+/// * `schedule` re-queues the running thread and pops the queue: with an empty `RUNQ` it picks the same thread again
+///   (`Arc::ptr_eq` branch), whose only effects are `account_slice` (already done by `account_user_tick` a few
+///   instructions ago), the advance of the scheduler clock `MIN_VR` by `pop_runnable` (repeated below via
+///   `advance_min_vr`), `sched::cpu_enter` (repeated below), the `nivcsw` count (repeated below), clearing `RESCHED`
+///   (required false here, or the waker's IPI was not yet taken: full path) and reaping `DEAD` (required empty).
+///   The thread must be Runnable, allowed on this CPU, and no power-management freeze may be in progress (`PM_ONLY`
+///   makes `schedule` throw every other thread off its CPU at the next tick).
+/// * `cpufreq::poll` returns at once unless the governor was ever configured; `maybe_writeback` returns until its
+///   500-tick interval has elapsed (it does disk I/O, so that tick takes the full path).
+/// * the signal part is `signal::fast_return_ok`, the check the lock-free system calls use.
+/// A thread woken after the `RUNQ` test sees `RESCHED` false and sends the reschedule IPI (vector 241), which is not
+/// handled here: it always takes the big lock.  Locks taken: `cur` (try), `RUNQ` (try), `DEAD` (try), `Thread::state`
+/// (try), `Thread::mask`; all are leaf spinlocks that interrupt handlers already took in `schedule` under the big lock,
+/// none is held while waiting for it, and `try_lock` failure just means "busy, full path".
+pub fn tick_quiet(tf: &mut TrapFrame) -> bool {
+    if TICK_QUIET_OFF.load(Ordering::Relaxed) || !tf.from_user() || tf.vector != 240 {
+        return false;
+    }
+    let cpu = gdt::cpu_id();
+    if RESCHED[cpu].load(Ordering::Acquire) || PM_ONLY.load(Ordering::Acquire) != 0 || crate::pm::cpufreq::poll_pending() || crate::fs::ramfs::writeback_due() {
+        return false;
+    }
+    let Some(t) = cur().try_lock().and_then(|g| g.as_ref().cloned()) else { return false };
+    if !t.affinity.test(cpu) || !RUNQ.try_lock().is_some_and(|q| q.is_empty()) || !DEAD.try_lock().is_some_and(|d| d.is_empty()) {
+        return false;
+    }
+    if !t.state.try_lock().is_some_and(|s| *s == ThreadState::Runnable) || !signal::fast_return_ok(&t, tf) {
+        return false;
+    }
+    crate::sync::debug::enter(0xffff, 240, t.tid);
+    if sched::fair() {
+        advance_min_vr(cpu, t.vr.load(Ordering::Relaxed)); // the pick of `schedule` would have seen the thread itself, alone in the queue
+    }
+    t.proc.nivcsw.fetch_add(1, Ordering::Relaxed);
+    sched::cpu_enter(cpu, t.vr.load(Ordering::Relaxed), sched::weight(t.nice.load(Ordering::Relaxed), t.policy.load(Ordering::Relaxed)), t.on_since.load(Ordering::Relaxed));
+    TICK_QUIET_N.fetch_add(1, Ordering::Relaxed);
+    crate::arch::apic::dispatch(240);
+    true
 }
 
 /// Timer preemption of user code.
