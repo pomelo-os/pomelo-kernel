@@ -238,7 +238,7 @@ fn sof_larger_than_data_stops_early() {
 /// Decode real-world JPEG files if present on this host (not part of the repo); prints a checksum.
 #[test]
 fn real_files_if_present() {
-    let dir = "/nonexistent";
+    let Ok(dir) = std::env::var("JPEG_SAMPLE_DIR") else { return };
     for f in ["AcceptMode.jpg", "PlanMode.jpg", "HighlightText.jpg"] {
         let Ok(data) = std::fs::read(format!("{dir}/{f}")) else { continue };
         let (i, out) = dec(&data, PixelFormat::Rgb888);
