@@ -24,7 +24,7 @@ need_dtb() {
 need_utest() { [ -x "$P/build/arm64/user/ktest" ] || "$P/tools/arm64-build-utest.sh" ktest; }
 case $WHAT in
   virt) python3 -I "$P/tools/arm64-test.py" --image "$IMAGE" "$@";;
-  a53)  need_dtb; need_utest; ( cd "$HERE/frozen" && sha256sum -c --quiet SHA256SUMS ); cp "$HERE/frozen/a53-atomics" "$P/build/arm64-a53/a53-atomics"
+  a53)  need_dtb; need_utest; [ -f "$HERE/frozen/a53-atomics" ] || fail "frozen/a53-atomics missing: build it, see frozen/README.md"; cp "$HERE/frozen/a53-atomics" "$P/build/arm64-a53/a53-atomics"
         python3 -I "$P/tools/arm64-a53-test.py" --image "$IMAGE" "$@";;
   pi)   need_dtb; need_utest; python3 -I "$P/tools/arm64-pi-test.py" --image "$IMAGE" "$@";;
   all)  "$0" virt; "$0" a53; "$0" pi;;

@@ -17,7 +17,7 @@ SYSROOT=$(rustc --print sysroot)
 [ -d "$SYSROOT/lib/rustlib/x86_64-unknown-none/lib" ] || fail "target not installed: run  rustup target add x86_64-unknown-none"
 
 # initramfs + console font are embedded by include_bytes!(pomelo/build/...)
-( cd "$HERE/initramfs" && sha256sum -c SHA256SUMS ) || fail "initramfs/ does not match initramfs/SHA256SUMS"
+[ -f "$HERE/initramfs/initramfs.cpio" ] || fail "initramfs/initramfs.cpio missing: provide your own initramfs (see initramfs/README.md)"
 mkdir -p "$HERE/pomelo/build"
 cp "$HERE/initramfs/initramfs.cpio" "$HERE/initramfs/font8x16.bin" "$HERE/pomelo/build/"
 

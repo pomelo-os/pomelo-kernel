@@ -8,8 +8,8 @@ pomelo-src/
   BUILD.md  build-kernel.sh (x86)  build-arm64.sh  build-all.sh  make-pi-image.sh  run-arm64-tests.sh
   .cargo/config.toml     crates.io -> ./vendor (x86 only needs it; the arm64 crates have NO dependencies)
   vendor/                cargo vendor of the x86 kernel's dependencies (18 crates, 8.5 MB). arm64: nothing to vendor (see below)
-  initramfs/             x86 initramfs.cpio (slim, 10.8 MB, FROZEN) + font8x16.bin + SHA256SUMS  -> embedded by include_bytes! in the x86 kernel
-  frozen/                a53-atomics (static aarch64 glibc test program, built from pomelo/tools/arm64-a53/a53-atomics.c), SHA256SUMS
+  initramfs/             font8x16.bin; x86 initramfs.cpio is NOT shipped, provide your own (initramfs/README.md) -> embedded by include_bytes! in the x86 kernel
+  frozen/                a53-atomics test program is NOT shipped; build it yourself (frozen/README.md)
   pomelo/ pomelofs/ lvm2/ tpm2/ partparse/ ntfs-ro/ hfsplus-ro/ btrfs-ro/ squashfs-ro/ iso9660-ro/    same ../ layout as <LIVE_ROOT>
   fuse-proto/ nmea/ ir-decode/ bt-hci/ i2c-core/ touch-proto/ wifi-fullmac/ sd-proto/ emmc-proto/ cred-core/ netlimit/    no_std protocol crates of the arm64 drivers (path dependencies of pomelo/arm64/Cargo.toml); each has host tests: `cd <crate> && cargo test --offline`
   jpeg-dec/ h264-dec/    no_std JPEG / H.264 decoders (docs/MEDIA.md): `cd <crate> && cargo test --release --offline` (14 / 15 tests); in tools/cross-check.sh; tools/rv32-bench = rv32 instruction-count harness for both
@@ -76,8 +76,8 @@ cd pomelo-src/pomelo && tools/arm64-pi-fetch.sh      # needs network once; sha25
 The prebuilt package (pomelo-arm64-prebuilt-*.tar.gz) has a firmware-less SD image; add the 6 files: `mcopy -i pomelo-arm64-pi-nofw.img@@1048576 start4.elf fixup4.dat start.elf fixup.dat bootcode.bin LICENCE.broadcom ::/` (MTOOLS_SKIP_CHECK=1).
 
 ## Frozen / stale inputs / 固定（過期）輸入
-* x86: initramfs/initramfs.cpio (slim, from the earlier snapshot; user programs not rebuilt from sources), font8x16.bin; sha256 in initramfs/SHA256SUMS.
-* arm64 kernel: none (built from the snapshot sources). frozen/a53-atomics: built earlier on the host with aarch64 gcc from tools/arm64-a53/a53-atomics.c (test input only).
+* x86: initramfs/initramfs.cpio is not included (third-party GPL/LGPL binaries): provide your own, see initramfs/README.md. font8x16.bin is included.
+* arm64 kernel: none (built from the sources). frozen/a53-atomics is not included: build it with an aarch64 gcc (see frozen/README.md); test input only.
 * Prebuilt package: initramfs.cpio of the Pi image is from 2026-12-04 16:15 (userland of build/arm64-user/root as of then, kernel-independent); its llama-server is the dotprod/LSE variant (SIGILL on Cortex-A53: 1178 unsupported instructions by tools/arm64-a53-scan.py).
   Use the baseline variant shipped beside it (llama-server-baseline, 0 unsupported). Pi 5 / A76 may use dotprod.
 * Not in this bundle, needs the 76 GB host tree / network / toolchains: full 233 MB x86 initramfs, arm64 userland (busybox, bash, desktop, Windows layer, AI service), GRUB images, models.
