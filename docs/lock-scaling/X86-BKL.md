@@ -127,3 +127,23 @@ Conditions (all must hold, read on this CPU at the time of the tick; any failed 
 | 8 | mix (cpu threads / stat threads) | 119452 / 260520 | 120255 / 262573 | 84.9 -> 0.5 |
 At smp 1 there is no local timer (only vector 32): identical (stat 1037653 / 1039714, cpu 30217 / 30226).  The big lock hold of vector 240 drops from 8-24 M to under 1 M cycles per phase (about 1000-2800 acquisitions per phase removed).  Honest summary: the throughput gain is within run-to-run noise (+0.3 % to +1.4 %; pipe at smp 4 -1.6 %, same noise); the real effect is that a CPU in user mode is no longer stalled by the queue for each tick (up to 2.4 M cycles = 1 ms per tick at smp 16 under mmap load).  A bigger win for ticks would need the device polls in `on_tick` off the big lock, which is driver work and was not attempted.
 Checks (smp 1, 4, 8, on and off): all ftest phases complete, `no leaks`, `uptime N ticks (100 Hz)` (about 2300-2390 ticks for the whole run, same with the switch off), `nanosleep(5ms)` x100 with N-1 spinning threads: avg 5.02-5.2 ms, max 5.0-6.0 ms (same as off), 10 ms `ITIMER_REAL` delivered to a spinning thread: 50 SIGALRM in 0.50 s (same as off), boot reaches `starting /init` at -smp 4.  Not verified: real hardware (APIC timer behaviour, cpufreq/ACPI platforms, NUMA), other personalities, more than 16 CPUs, long soak.
+
+## 9. Is the global `RUNQ` lock worth splitting into per-CPU queues?  Measured: no (no code change)
+Question: does the `RUNQ` spinlock (task/mod.rs, taken by `runq_push`, `pop_runnable`, `runq_has_for`, `runq_is_empty`) cost anything on the wake path, e.g. for lock-free wakers (futex WAKE, `WaitQueue::wake_all`) racing with schedulers?
+
+Method.  Temporary instrumentation (not committed): every `RUNQ.lock()` call site wrapped to count calls, calls whose lock acquisition took more than 400 TSC cycles ("contended"), the cycles spent waiting in those, and the cycles the lock was held; printed at shutdown.  Workload: a static guest program (not committed) with five 2 s phases that generate cross-CPU wake-ups: mutex/condvar ping-pong between thread pairs, raw futex wait/wake pairs, pipe ping-pong between two threads, a futex token ring over N threads (every thread blocks, one wakes the next), pthread barrier rounds.  QEMU/KVM, TSC 2.5 GHz, `-smp N` with N threads (2 at smp 1, 8 ring threads minimum), 3 runs each, kernel `--features bklprof`.  Every phase completed, "no leaks", boot reached `starting /init`, shutdown `uptime N ticks (100 Hz)`.
+
+Totals over the 10 s run (sum over the four call sites; range of 3 runs):
+
+| smp | RUNQ calls | contended | wait cycles | hold cycles | wait / (10 s x 2.5 GHz x N) |
+|----:|-----------:|----------:|------------:|------------:|-----------------------------:|
+| 1 | 15.9-16.1 M | 180-223 | 1.7-2.2 M | 1.91 G | 0.01 % |
+| 4 | 1.25-1.34 M | 60-88 k | 45-71 M | 0.67-0.70 G | 0.05-0.07 % |
+| 8 | 0.86-0.97 M | 37-45 k | 33-39 M | 0.45-0.50 G | 0.02 % |
+| 16 | 1.45-1.48 M | 123-125 k | 128-132 M | 0.80 G | 0.03 % |
+
+Per wake-up operation the RUNQ wait is about 20-100 cycles against 4000+ cycles per operation (ops/s per phase were 0.25-0.9 M/s); the longest single hold was about 66 k cycles (26 us), at smp 1.  So even with 16 CPUs the lock is contended on ~9 % of acquisitions but the total wait is three hundredths of a percent of CPU time.  The `pop_runnable` O(n) scan matters little because the queue is short in these workloads.
+
+What does show up is that throughput does not scale: ops/s per phase at smp 16 is the same or lower than at smp 1 (condvar 600 k/s vs 730 k/s, pipe 404 k/s vs 720 k/s, barrier 375 k/s vs 840 k/s), i.e. the cost is cross-CPU wake-up itself (reschedule IPIs = VM exits under KVM, idle CPUs entering/leaving halt, the BKL that `schedule()` and the idle loop take), not the run-queue lock.  This was not decomposed further here.
+
+Conclusion: per-CPU run queues would not pay off now, and they would have to re-implement the weighted-fair `vr` / `MIN_VR` / `cpu_start_vr` ordering and affinity / `pm_may_run` selection across queues.  No scheduler code was changed and no kernel command-line switch was added.  Unverified: real hardware (QEMU/KVM guest only; a real machine has cheaper IPIs and a different cache-line transfer cost), workloads with very long run queues.
