@@ -63,3 +63,23 @@ Not added: a boot selftest (the fast path needs a user thread context; a kernel-
 * TCG smoke boot with -smp 1, 2, 4 reaches `starting /init` and the emergency shell.
 * A freestanding static test (no libc, gcc -nostdlib, 4 threads via clone; source not committed to the tree) was appended to a *copy* of the frozen initramfs, built into a throwaway kernel and run with `init=/ftest` on -smp 1/2/4: it hammers all 10 calls 3000x per thread, checks values against slow-path equivalents (prlimit64 for getrlimit, getuid family for getres*, getpgid(pid), gettid) and the EFAULT/EINVAL cases.  Result `FTEST OK` on all three.  With `diag=1`, `/proc/pomelo_syscalls` showed calls_lockfree counts (e.g. nr 97: 12000 lock-free, 48000 locked = the error cases) so the fast path was really taken.
 * Not verified: any performance, KVM behaviour, the user-land test suite, seccomp/NT/Darwin personalities with the new calls (they are declined by the existing guards, by reading).
+
+## 8. Is the global `RUNQ` lock worth splitting into per-CPU queues?  Measured: no (no code change)
+Question: does the `RUNQ` spinlock (task/mod.rs, taken by `runq_push`, `pop_runnable`, `runq_has_for`, `runq_is_empty`) cost anything on the wake path, e.g. for lock-free wakers (futex WAKE, `WaitQueue::wake_all`) racing with schedulers?
+
+Method.  Temporary instrumentation (not committed): every `RUNQ.lock()` call site wrapped to count calls, calls whose lock acquisition took more than 400 TSC cycles ("contended"), the cycles spent waiting in those, and the cycles the lock was held; printed at shutdown.  Workload: a static guest program (not committed) with five 2 s phases that generate cross-CPU wake-ups: mutex/condvar ping-pong between thread pairs, raw futex wait/wake pairs, pipe ping-pong between two threads, a futex token ring over N threads (every thread blocks, one wakes the next), pthread barrier rounds.  QEMU/KVM, TSC 2.5 GHz, `-smp N` with N threads (2 at smp 1, 8 ring threads minimum), 3 runs each, kernel `--features bklprof`.  Every phase completed, "no leaks", boot reached `starting /init`, shutdown `uptime N ticks (100 Hz)`.
+
+Totals over the 10 s run (sum over the four call sites; range of 3 runs):
+
+| smp | RUNQ calls | contended | wait cycles | hold cycles | wait / (10 s x 2.5 GHz x N) |
+|----:|-----------:|----------:|------------:|------------:|-----------------------------:|
+| 1 | 15.9-16.1 M | 180-223 | 1.7-2.2 M | 1.91 G | 0.01 % |
+| 4 | 1.25-1.34 M | 60-88 k | 45-71 M | 0.67-0.70 G | 0.05-0.07 % |
+| 8 | 0.86-0.97 M | 37-45 k | 33-39 M | 0.45-0.50 G | 0.02 % |
+| 16 | 1.45-1.48 M | 123-125 k | 128-132 M | 0.80 G | 0.03 % |
+
+Per wake-up operation the RUNQ wait is about 20-100 cycles against 4000+ cycles per operation (ops/s per phase were 0.25-0.9 M/s); the longest single hold was about 66 k cycles (26 us), at smp 1.  So even with 16 CPUs the lock is contended on ~9 % of acquisitions but the total wait is three hundredths of a percent of CPU time.  The `pop_runnable` O(n) scan matters little because the queue is short in these workloads.
+
+What does show up is that throughput does not scale: ops/s per phase at smp 16 is the same or lower than at smp 1 (condvar 600 k/s vs 730 k/s, pipe 404 k/s vs 720 k/s, barrier 375 k/s vs 840 k/s), i.e. the cost is cross-CPU wake-up itself (reschedule IPIs = VM exits under KVM, idle CPUs entering/leaving halt, the BKL that `schedule()` and the idle loop take), not the run-queue lock.  This was not decomposed further here.
+
+Conclusion: per-CPU run queues would not pay off now, and they would have to re-implement the weighted-fair `vr` / `MIN_VR` / `cpu_start_vr` ordering and affinity / `pm_may_run` selection across queues.  No scheduler code was changed and no kernel command-line switch was added.  Unverified: real hardware (QEMU/KVM guest only; a real machine has cheaper IPIs and a different cache-line transfer cost), workloads with very long run queues.
