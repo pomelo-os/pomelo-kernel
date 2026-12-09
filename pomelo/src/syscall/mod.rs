@@ -3043,7 +3043,8 @@ fn sys_syslog(p: &Process, kind: u64, buf: u64, len: u64) -> SysResult {
     }
 }
 
-fn sys_sysinfo(p: &Process, buf: u64) -> SysResult {
+/// The `struct sysinfo` image (shared with the lock-free path): takes `FRAMES` (briefly) and `TABLE` (briefly), nothing else.
+pub(crate) fn sysinfo_bytes() -> [u8; 112] {
     let (free, total) = phys::stats();
     let mut si = [0u8; 112];
     si[0..8].copy_from_slice(&(pic::ticks() / pic::HZ).to_le_bytes());
@@ -3056,7 +3057,11 @@ fn sys_sysinfo(p: &Process, buf: u64) -> SysResult {
     si[40..48].copy_from_slice(&(free as u64 * PAGE_SIZE).to_le_bytes());
     si[80..82].copy_from_slice(&(task::count() as u16).to_le_bytes());
     si[104..108].copy_from_slice(&1u32.to_le_bytes()); // mem_unit
-    uwrite(p, buf, &si).map(|_| 0)
+    si
+}
+
+fn sys_sysinfo(p: &Process, buf: u64) -> SysResult {
+    uwrite(p, buf, &sysinfo_bytes()).map(|_| 0)
 }
 
 fn sys_getrandom(p: &Process, buf: u64, len: u64) -> SysResult {

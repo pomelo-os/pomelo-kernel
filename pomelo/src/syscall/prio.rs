@@ -301,18 +301,23 @@ pub fn sys_getcpu(p: &Process, cpu_ptr: u64, node_ptr: u64) -> SysResult {
     Ok(0)
 }
 
-/// times(2): process and waited-for children CPU times in clock ticks (100 Hz); returns the tick count.
+/// The `struct tms` of times(2): process and waited-for children CPU times in clock ticks (100 Hz).  Shared with the lock-free path.
+pub(super) fn times_bytes(p: &Process) -> [u8; 32] {
+    let me = p.rusage();
+    let ch = *p.children.lock();
+    let tick = |us: u64| us / (1_000_000 / crate::arch::pic::HZ);
+    let mut b = [0u8; 32];
+    b[0..8].copy_from_slice(&tick(me.utime_us).to_le_bytes());
+    b[8..16].copy_from_slice(&tick(me.stime_us).to_le_bytes());
+    b[16..24].copy_from_slice(&tick(ch.utime_us).to_le_bytes());
+    b[24..32].copy_from_slice(&tick(ch.stime_us).to_le_bytes());
+    b
+}
+
+/// times(2): returns the tick count.
 pub fn sys_times(p: &Process, buf: u64) -> SysResult {
     if buf != 0 {
-        let me = p.rusage();
-        let ch = p.children.lock().clone();
-        let tick = |us: u64| us / (1_000_000 / crate::arch::pic::HZ);
-        let mut b = [0u8; 32];
-        b[0..8].copy_from_slice(&tick(me.utime_us).to_le_bytes());
-        b[8..16].copy_from_slice(&tick(me.stime_us).to_le_bytes());
-        b[16..24].copy_from_slice(&tick(ch.utime_us).to_le_bytes());
-        b[24..32].copy_from_slice(&tick(ch.stime_us).to_le_bytes());
-        uwrite(p, buf, &b)?;
+        uwrite(p, buf, &times_bytes(p))?;
     }
     Ok(crate::arch::pic::ticks())
 }
