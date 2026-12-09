@@ -1130,6 +1130,11 @@ pub fn wrote(inode: &Arc<Inode>, n: usize) {
     }
 }
 
+/// Has the write-back interval elapsed (would `maybe_writeback` look at the dirty list)?  Read-only.
+pub fn writeback_due() -> bool {
+    crate::arch::pic::ticks().saturating_sub(LAST_WRITEBACK.load(Ordering::Relaxed)) >= WRITEBACK_INTERVAL
+}
+
 /// Write dirty data out if the interval has elapsed.  Called when the
 /// system is idle and from the timer path of running programs.
 pub fn maybe_writeback() {

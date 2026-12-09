@@ -389,6 +389,9 @@ fn boot_main(boot: arch::pvh::BootInfo) -> ! {
     if let Some(mask) = boot.arg("fastoff").and_then(|v| v.parse::<u64>().ok()) {
         syscall::fast::OFF.store(mask, core::sync::atomic::Ordering::Relaxed);
     }
+    if boot.arg("tickfast") == Some("0") || boot.arg("nofast").is_some() {
+        task::TICK_QUIET_OFF.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
     if boot.arg("nofast").is_some() {
         syscall::fast::DISABLED.store(true, core::sync::atomic::Ordering::Relaxed);
     }

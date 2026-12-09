@@ -133,5 +133,6 @@ pub fn text() -> alloc::string::String {
             let _ = writeln!(s, "{k} {} {} {} {} {} {} {}", r[0], r[1], r[2], r[3], r[4], r[5], r[6]);
         }
     }
+    let _ = writeln!(s, "# tick_quiet {}", crate::task::TICK_QUIET_N.load(Relaxed));
     s
 }
