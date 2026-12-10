@@ -31,7 +31,7 @@ Hooks that run before dispatch: seccomp (`seccomp::check` after the BKL is taken
 
 ## 5. Ranking of further candidates (most to least valuable/safe)
 Safe-now (implemented): see section 6.
-1. `getcwd` 79: reads `cwd` then `root` (two locks).  Faultless copy is available, but a concurrent chdir+chroot by another thread could yield a mixed pair (transient "/" or odd path) that never existed; the BKL prevented that.  Needs a decision (one lock for both, or a seqlock).  Not done.
+1. `getcwd` 79: DONE (section 6c).
 2. `getgroups` 115, `sysinfo` 99, `times` 100 / `getrusage` 98: DONE (section 6b).
 3. (merged into 2)
 4. `getcpu` 309 (without node pointer), `getrandom` 318 (<= 256 bytes): DONE (section 6b).
@@ -69,6 +69,16 @@ Lock facts (read from source): `Spinlock` does not mask interrupts, but the sysc
 | 100 | times | `rusage()`: atomics, per-CPU current-thread slot, `mm` read (released); `children` leaf lock; then `mm` read for the store | bad pointer (buf == 0 is fine).  Shared `times_bytes()` |
 | 98 | getrusage | same as times | who not in {0, 1, -1} (EINVAL), bad pointer |
 Differences from the BKL path: results are snapshots without excluding concurrent setgroups / wait4 / fork / exit in other threads, which is what each call may return on Linux too (each field is read atomically, as before: even under the BKL `rusage()` read atomics written by other CPUs' ticks, which ran under the BKL only on their own CPU).  Not done: getcwd (cwd and root are two locks set non-atomically by chdir/chroot; a lock-free reader could see a pair that never existed), and getcpu with a node pointer.
+
+## 6c. getcwd (fast.rs bit 36, nr 79)
+`visible_cwd` used to clone `cwd` and then `root` in two separate lock sections; chdir and chroot each write one of them, so a reader racing with `chdir(A); chroot(R); chdir(B)` in another thread could see (A, R), a pair that never existed (the BKL used to exclude that).  Now `visible_cwd` holds both locks (cwd, then root; no other place takes two, `current_root` takes only root) and builds the string under them, so the pair is a real snapshot.  The fast path calls it, then copies out with `copy_out_present`; a buffer that is too small (ERANGE) or a bad pointer returns `None` and the normal path reports the errno.
+Test: `user-tests/x86_getcwd_ftest.c` (freestanding, `init=/gctest` in a throwaway kernel whose initramfs had it appended).  Checks "/" , ERANGE, exact size, EFAULT, cwd after chdir, a second thread flipping cwd between /gca and /gca/b while the main thread calls getcwd 300000 times (always one of the two), and the chroot view; PASSED at smp 1, 2, 4 (TCG) with the fast path on and off, no leaks.
+Throughput (KVM, `-cpu host`, 4 threads x 200000 calls, ops/s, 2 boots each, same binary, `fastoff=68719476736` = off):
+| smp | off | on |
+|---|---|---|
+| 1 | 2.38 M / 2.38 M | 3.08 M / 3.09 M |
+| 4 | 0.60 M / 0.59 M | 1.17 M / 1.15 M |
+Still decided by the BKL only in the sense that the old path serialises; the new path scales only as far as the two spinlocks (per process) allow.  Not tested: seccomp / non-Linux personalities (declined by the existing guards).
 
 ## 7. Verification actually done (QEMU TCG only)
 * `./build-kernel.sh --package`: builds; 222 `warning` lines before and after (identical set, none introduced).

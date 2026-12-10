@@ -1928,13 +1928,17 @@ fn sys_chroot(p: &Process, path: u64) -> SysResult {
 }
 
 /// The working directory as the process sees it (below its root).
-fn visible_cwd(p: &Process) -> String {
-    let cwd = p.cwd.lock().clone();
-    let root = p.root.lock().clone();
+/// Both locks are held (cwd, then root: the only place that takes two) so the pair is a snapshot that existed: chdir and
+/// chroot each write one field, so a reader that took them one after the other could combine a cwd and a root that
+/// were never current together.  Also used by the lock-free `getcwd` (fast.rs).
+pub(crate) fn visible_cwd(p: &Process) -> String {
+    let cwd_g = p.cwd.lock();
+    let root_g = p.root.lock();
+    let (cwd, root) = (cwd_g.as_str(), root_g.as_str());
     if root == "/" {
-        return cwd;
+        return String::from(cwd);
     }
-    match cwd.strip_prefix(root.as_str()) {
+    match cwd.strip_prefix(root) {
         Some("") => String::from("/"),
         Some(r) if r.starts_with('/') => String::from(r),
         _ => String::from("/"), // outside the root: walks start at the root then (see ramfs::walk)

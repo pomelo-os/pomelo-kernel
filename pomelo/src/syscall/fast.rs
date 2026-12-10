@@ -27,7 +27,7 @@ pub static DISABLED: core::sync::atomic::AtomicBool = core::sync::atomic::Atomic
 /// `fastoff=MASK` (decimal) turns single fast paths off, for bisecting: bit i = the i-th entry of `LIST`, bit 63 = the
 /// page-fault path.
 pub static OFF: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-const LIST: [u64; 36] = [0, 1, 24, 39, 96, 102, 104, 107, 108, 110, 111, 186, 201, 202, 228, 5, 8, 17, 18, 3, 63, 229, 97, 118, 120, 121, 124, 218, 95, 273, 309, 318, 99, 115, 100, 98];
+const LIST: [u64; 37] = [0, 1, 24, 39, 96, 102, 104, 107, 108, 110, 111, 186, 201, 202, 228, 5, 8, 17, 18, 3, 63, 229, 97, 118, 120, 121, 124, 218, 95, 273, 309, 318, 99, 115, 100, 98, 79];
 
 fn off(nr: u64) -> bool {
     LIST.iter().position(|&n| n == nr).is_some_and(|i| OFF.load(Ordering::Relaxed) & (1 << i) != 0)
@@ -36,7 +36,7 @@ fn off(nr: u64) -> bool {
 /// Does system call `nr` have a lock-free implementation?
 pub const fn bkl_free(nr: u64) -> bool {
     matches!(nr, 0 | 1 | 3 | 5 | 8 | 17 | 18 | 39 | 96 | 102 | 104 | 107 | 108 | 110 | 111 | 24 | 186 | 201 | 202 | 228
-            | 63 | 229 | 97 | 118 | 120 | 121 | 124 | 218 | 95 | 273 | 309 | 318 | 99 | 115 | 100 | 98)
+            | 63 | 229 | 97 | 118 | 120 | 121 | 124 | 218 | 95 | 273 | 309 | 318 | 99 | 115 | 100 | 98 | 79)
 }
 
 /// Try to run the system call in `tf.rax` without the big lock.  True = done (the frame is ready to return to user
@@ -166,6 +166,19 @@ fn run(me: &Arc<Thread>, tf: &TrapFrame) -> Option<u64> {
             } else {
                 None
             }
+        }
+        // getcwd: one snapshot of cwd and root under both locks (`visible_cwd`); too small a buffer (ERANGE) or a bad
+        // pointer is left to the normal path.
+        79 => {
+            let cwd = super::visible_cwd(&me.proc);
+            let n = cwd.len() as u64 + 1;
+            if n > a1 {
+                return None;
+            }
+            let mut tmp = alloc::vec::Vec::with_capacity(n as usize);
+            tmp.extend_from_slice(cwd.as_bytes());
+            tmp.push(0);
+            user_out(me, a0, &tmp).then_some(n)
         }
         // uname: the host name is behind its own spinlock; nothing else is read.
         63 => user_out(me, a0, &super::uname_bytes()).then_some(0),
