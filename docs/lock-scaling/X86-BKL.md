@@ -351,8 +351,8 @@ Why futex at 2 CPUs is slower with `lfsleep=1`: explained in §11.11 (the two se
 
 With no `lfsleep=` on the command line the switch is now on when 8 or more CPUs are online at boot and off below that;
 `lfsleep=1` / `lfsleep=0` still force it.  The run queue shards cover every CPU the machine has (`present`, not
-`online`, which drops to 1 while the other CPUs restart after a system sleep).  Not tested: suspend/resume with
-`lfsleep` on, and real hardware (see §11.9).
+`online`, which drops to 1 while the other CPUs restart after a system sleep).  Suspend/resume with `lfsleep` on: §11.12.
+Not tested: real hardware (see §11.9).
 
 Default boot (no argument), k ops/s, median of 3, all clean:
 
@@ -381,3 +381,15 @@ smp 2, KVM, `wk` with a context-switch count per phase (`ctxt` of `/proc/stat` b
 With `lfsleep=0`, futex and condvar threads at 2 CPUs almost never sleep: a `FUTEX_WAIT` waits for the big lock, the partner changes the word meanwhile and the call returns `EAGAIN` (the mechanism of §11.4), so the pair spins through system calls.  With `lfsleep=1` every operation is a real sleep and wake-up, so the two settings do not do the same work and the ratio (5 to 6 times in this run, 3.4 in the earlier table; the runs differ by about 10 %) compares a spin loop with a sleep/wake cycle.  The pipe phase, where both settings really sleep (0.9 to 1.0 switches per op), shows `lfsleep=1` ahead (1.29 times).  The cost of one real sleep and wake-up with `lfsleep=1` at 2 CPUs is about 2 us of wall time per switch (975 k switches in 2 s on 2 CPUs).
 
 It is not the idle CPU waking up: with `idle.poll=0` (halt at once) `lfsleep=1` gets worse (futex 0.43 M, condvar 0.08 M) and with 200 us (default) or 2000 us it stays at 0.77 to 0.98 M futex, so the spin window is not what limits it.  Not measured: Linux at smp 2 (whether it sleeps on this workload), and where the 2 us go inside the sleep/wake path.  That is why the default stays "off below 8 CPUs": at small CPU counts the lock-free sleep is paid for with real sleeps that the locked path avoids by accident.
+
+### 11.12 Suspend/resume with `lfsleep=1`
+
+Test program (not committed): 4 threads (2 pairs) ping-pong on private futexes for the whole run, so there are always lock-free sleepers; the main thread sets `/sys/class/rtc/rtc0/wakealarm` to now+3 s, writes the state to `/sys/power/state`, and after the write returns checks that the pairs make progress again (> 1000 ops in 1 s).  Two cycles per boot.  QEMU 8.2.2, KVM.
+
+| state | smp | lfsleep | result |
+|---|---|---|---|
+| freeze | 1 | 0 / 1 | 2 cycles each: PASSED (0.84 M / 0.91 M ops per s after wake, same as before), no leaks |
+| freeze | 4 | 0 / 1 | 2 cycles each: PASSED (0.66 M / 1.18 M ops per s after wake), no leaks, `pm_stats freeze 2` |
+| mem (S3) | 1, 4 | 1 (and 0 at smp 1) | **not verified**: the guest reaches `entering S3`, QEMU reports `paused (suspended)`, but after `system_wakeup` from the monitor the guest printed nothing more, with `lfsleep=0` as well as `=1` |
+
+So `freeze` (s2idle) with lock-free sleepers is fine; for S3 the harness did not show a resume at all, with or without `lfsleep`, so this says nothing against `lfsleep`, and nothing for it either.  Unresolved: whether S3 resume works in this QEMU setup (`-global PIIX4_PM.disable_s3=0`, wake by monitor `system_wakeup`, no RTC wake: `wake GPEs []`); the next step would be the same test with a guest that does not use `lfsleep` and no threads (plain sleep), to separate a harness limit from a kernel problem.  `lfsleep` on by default from 8 CPUs therefore has only the freeze result behind it for system sleep.
