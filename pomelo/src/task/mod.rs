@@ -755,6 +755,9 @@ pub fn wake(t: &Arc<Thread>) {
         let pre = place_woken(t);
         // Queue it while the state lock is held: the thread may still be on its way into `schedule` on another CPU,
         // which decides under the same lock whether to queue it (once, see `runq_push`).
+        if lf() && mailbox_wake(t) {
+            return; // handed to an idle CPU without touching the shared queue
+        }
         runq_push(t);
         drop(state);
         kick_idle(&t.affinity.load(), pre);
@@ -800,14 +803,108 @@ pub fn runq_is_empty() -> bool {
 /// Insert `t` into the run queue unless it is queued already.
 fn runq_push(t: &Arc<Thread>) {
     if !t.queued.swap(true, Ordering::AcqRel) {
-        let vr = if sched::fair() { t.vr.load(Ordering::Relaxed) } else { 0 };
-        let seq = RQ_SEQ.fetch_add(1, Ordering::Relaxed);
-        RUNQ.lock().insert((vr, seq), t.clone());
+        runq_insert(t);
     }
+}
+
+/// Insert `t` into the run queue (its `queued` flag is set already).
+fn runq_insert(t: &Arc<Thread>) {
+    let vr = if sched::fair() { t.vr.load(Ordering::Relaxed) } else { 0 };
+    let seq = RQ_SEQ.fetch_add(1, Ordering::Relaxed);
+    RUNQ.lock().insert((vr, seq), t.clone());
+}
+
+/// Per-CPU hand-off slot (`lfsleep=1`): a waker that finds an idle CPU puts the woken thread here instead of into the
+/// shared `RUNQ`, whose lock every wake-up and every idle CPU would otherwise fight for.  Only the owning CPU takes
+/// from its slot; a thread in a slot has `queued` set, like one in `RUNQ`.  `MB_FULL` is the lock-free "is there
+/// something" test (changed only with the slot lock held).
+static MAILBOX: [Spinlock<Option<Arc<Thread>>>; MAX_CPUS] = [const { Spinlock::new(None) }; MAX_CPUS];
+static MB_FULL: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+
+/// Hand the woken thread `t` (state already Runnable, not queued) to an idle CPU allowed by its affinity, trying the CPU
+/// it ran on last first.  False = no slot taken: the caller queues it in `RUNQ` and kicks as usual.
+/// Order matters: slot first, then the kick flag (a CPU that sees the flag finds the thread), then look at `IDLE` again:
+/// a CPU that left its idle loop meanwhile may not look at its slot for a whole tick, so the thread is taken back.
+fn mailbox_wake(t: &Arc<Thread>) -> bool {
+    let online = smp::online();
+    if online == 1 || t.queued.load(Ordering::Acquire) {
+        return false;
+    }
+    let me = gdt::cpu_id();
+    let allowed = t.affinity.load();
+    let start = t.last_cpu.load(Ordering::Relaxed) as usize;
+    for i in 0..online {
+        let c = (start + i) % online;
+        if c == me || !allowed.test(c) || !IDLE[c].load(Ordering::Acquire) || MB_FULL[c].load(Ordering::Acquire) {
+            continue;
+        }
+        if t.queued.swap(true, Ordering::AcqRel) {
+            return true; // somebody queued it in the meantime
+        }
+        {
+            let mut slot = MAILBOX[c].lock();
+            if slot.is_some() {
+                drop(slot);
+                t.queued.store(false, Ordering::Release);
+                continue;
+            }
+            *slot = Some(t.clone());
+            MB_FULL[c].store(true, Ordering::Release);
+        }
+        if !KICKED[c].swap(true, Ordering::SeqCst) && !POLLING[c].load(Ordering::SeqCst) {
+            smp::send_resched(c); // a spinning idle CPU sees the flag by itself, a halted one needs the IPI
+        }
+        if !IDLE[c].load(Ordering::SeqCst) {
+            // It left the idle loop after we chose it: take the thread back unless it was taken already.
+            let mut slot = MAILBOX[c].lock();
+            if slot.as_ref().is_some_and(|x| Arc::ptr_eq(x, t)) {
+                *slot = None;
+                MB_FULL[c].store(false, Ordering::Release);
+                drop(slot);
+                t.queued.store(false, Ordering::Release);
+                return false;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// Take the thread handed to this CPU, if any (`lfsleep=1`).
+fn mailbox_take(cpu: usize) -> Option<Arc<Thread>> {
+    if !MB_FULL[cpu].load(Ordering::Acquire) {
+        return None;
+    }
+    let t = {
+        let mut slot = MAILBOX[cpu].lock();
+        let t = slot.take();
+        MB_FULL[cpu].store(false, Ordering::Release);
+        t?
+    };
+    if !t.affinity.test(cpu) || !pm_may_run(&t) {
+        runq_insert(&t); // not for this CPU after all: the shared queue decides
+        return None;
+    }
+    if !ctx_saved(&t, cpu) {
+        // The CPU that put it to sleep is still saving its registers (a few hundred cycles).  Wait for it, unless that CPU
+        // may be waiting for the big lock that we hold: then the shared queue takes it, and the saving CPU looks again.
+        if crate::sync::bkl::held() {
+            runq_insert(&t);
+            return None;
+        }
+        while !ctx_saved(&t, cpu) {
+            core::hint::spin_loop();
+        }
+    }
+    t.queued.store(false, Ordering::Release);
+    Some(t)
 }
 
 /// Is there a queued thread that may run on `cpu`?
 fn runq_has_for(cpu: usize) -> bool {
+    if MB_FULL[cpu].load(Ordering::Acquire) {
+        return true;
+    }
     RUNQ.lock().values().any(|t| t.affinity.test(cpu) && pm_may_run(t) && ctx_saved(t, cpu))
 }
 
@@ -830,6 +927,11 @@ fn advance_min_vr(cpu: usize, v: u64) {
 
 /// The queued thread with the smallest virtual runtime that may run on `cpu`.
 fn pop_runnable(cpu: usize) -> Option<Arc<Thread>> {
+    if lf()
+        && let Some(t) = mailbox_take(cpu)
+    {
+        return Some(t);
+    }
     let mut q = RUNQ.lock();
     let key = *q.iter().find(|(_, t)| t.affinity.test(cpu) && pm_may_run(t) && ctx_saved(t, cpu))?.0;
     if sched::fair()
@@ -1403,7 +1505,7 @@ pub fn tick_quiet(tf: &mut TrapFrame) -> bool {
         return false;
     }
     let Some(t) = cur().try_lock().and_then(|g| g.as_ref().cloned()) else { return false };
-    if !t.affinity.test(cpu) || !RUNQ.try_lock().is_some_and(|q| q.is_empty()) || !DEAD.try_lock().is_some_and(|d| d.is_empty()) {
+    if !t.affinity.test(cpu) || MB_FULL[cpu].load(Ordering::Acquire) || !RUNQ.try_lock().is_some_and(|q| q.is_empty()) || !DEAD.try_lock().is_some_and(|d| d.is_empty()) {
         return false;
     }
     if !t.state.try_lock().is_some_and(|s| *s == ThreadState::Runnable) || !signal::fast_return_ok(&t, tf) {

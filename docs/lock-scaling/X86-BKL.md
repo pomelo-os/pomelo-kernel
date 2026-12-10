@@ -243,3 +243,16 @@ In condvar 98 % of the `RUNQ` acquisitions were contended (push 652 k, average w
 Tried and dropped (smp 16 / smp 4, `lfsleep=1`, median of 3, k ops/s, before -> after): (a) an atomic length of `RUNQ` so that an empty queue is answered without the lock, plus `advance_min_vr` moved out of the lock; (b) `kick_idle` trying the CPU the woken thread ran on last first (instead of always starting at CPU 0).  Together: futex 3300 -> 2426 / 1342 -> 816, condvar 417 -> 371 / 310 -> 343, ring 385 -> 358 / 382 -> 363, barrier 281 -> 309 / 317 -> 299.  No gain, a loss in the futex phase, so neither was committed; with `lfsleep=0` the numbers are unchanged (condvar 648, futex 755, pipe 474, ring 239, barrier 438).
 
 Conclusion: to make the sleeping path scale, the wake-up of a thread onto an idle CPU must not go through one shared queue lock (per-CPU run queues, or a per-CPU hand-off slot that an idle CPU checks before the shared queue).  That is a scheduler change (weighted-fair ordering, affinity, `pm_may_run`, preemption of busy CPUs, races between a CPU that stops being idle and a waker that already chose it) and is not started.  Section 9's conclusion (not worth splitting) was measured while the big lock serialised everything; with `lfsleep=1` it no longer holds.
+
+### 11.7 Per-CPU hand-off slot for wake-ups (`lfsleep=1`): condvar and barrier recover
+Change (task/mod.rs, only with `lfsleep=1`): `wake()` first tries `mailbox_wake`: pick an idle CPU allowed by the thread's affinity (the one it ran on last first), put the thread into that CPU's slot (`MAILBOX[c]`, a one-element slot with its own spinlock, `MB_FULL[c]` as the lock-free test), then set `KICKED[c]` (IPI only if the CPU halts, a spinning idle CPU sees the flag), then look at `IDLE[c]` again: if the CPU left its idle loop in the meantime the thread is taken back out of the slot and takes the old path (`RUNQ` and `kick_idle`), so it cannot wait for the next tick on a busy CPU.  `pop_runnable` looks at the CPU's own slot first; `runq_has_for` (the idle CPU's last check before halting) and `tick_quiet` count the slot.  A taken thread whose registers are not saved yet (11.2) is waited for, unless this CPU holds the big lock (the saving CPU may be waiting for it): then it goes to `RUNQ`.  Lock order: thread `state` > slot > nothing else (the slot lock is dropped before `RUNQ` is taken).
+
+Result (same kernel build, `lfsleep` 1 before / 1 now / 0, smp 16, median of 3 runs, k ops/s; Linux from section 10):
+| phase | on, before | on, now | off | Linux |
+|---|---|---|---|---|
+| condvar | 422 | 624 | 634 | 929 |
+| futex | 3581 | 3687 | 746 | 993 |
+| pipe | 477 | 467 | 476 | 866 |
+| ring | 386 | 379 | 253 | 107 |
+| barrier | 285 | 406 | 433 | 150 |
+smp 4: condvar 341 -> 529 (off 629), futex 1361 -> 1367, ring 372 -> 351, barrier 322 -> 425 (off 480).  All 27 runs completed with `no leaks` and no panic; with `lfsleep=0` the numbers did not change.  So the regression of 11.3/11.4 is mostly gone (condvar -2 % and barrier -6 % against off at smp 16) while futex stays 4.9 times and ring 1.5 times faster than off.  Still behind Linux: condvar (624 against 929) and pipe (the blocking `read` is not lock-free yet).
