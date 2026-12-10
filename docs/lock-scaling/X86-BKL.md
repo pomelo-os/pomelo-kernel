@@ -296,3 +296,30 @@ timeouts, four processes ping-ponging):
 Linux guest at smp 16: pipe 866, condvar 929.  `lfsleep=1` pipe at 16 CPUs now matches Linux; at smp 4 it is still below
 `lfsleep=0` pipe (419 vs 530), and condvar/barrier at smp 4 lose to `lfsleep=0`, so it stays off by default.  Remaining
 limits: global `RUNQ` when no CPU is idle, the heap lock for allocation-heavy paths, real hardware untested.
+
+### 11.9 Sharded run queue (`lfsleep=1`)
+
+The global `RUNQ` lock was the limit once the big lock was out of the sleep path (§11.6).  The queue is now one
+`BTreeMap` per CPU ("shard", chosen by the CPU the thread ran on last; per-shard sequence number, entry count and smallest
+virtual runtime as atomics).  A pick takes from its own shard first, then from the others, so no CPU idles while another
+has work.  The scheduler clock still advances to the smallest virtual runtime over all shards.  Without `lfsleep=1`
+everything lives in shard 0: same order, same behaviour as before.  Cost: with `lfsleep=1` the order is "own shard first",
+not strictly global virtual-runtime order (like per-CPU queues elsewhere).
+
+**Result** (smp 16, k ops/s, median of 3, all clean; before = §11.8):
+
+| phase | lf1 before | lf1 now | lf0 now (was) | Linux guest |
+|---|---|---|---|---|
+| condvar | 597 | 1481 | 647 (637) | 929 |
+| futex | 3136 | 6743 | 798 (761) | 993 |
+| pipe | 882 | 972 | 538 (534) | 866 |
+| ring | 387 | 386 | 243 (253) | 107 |
+| barrier | 398 | 413 | 441 (433) | 150 |
+
+smp 4, lf1 now: condvar 603, futex 1160, pipe 429, ring 368, barrier 441 (lf0: 671, 704, 544, 239, 489): at 4 CPUs
+`lfsleep=1` still loses on condvar, pipe and barrier, so it stays off by default.  `lfstress` PASSED with no leaks:
+smp 1, 4 and 16 with lfsleep=1 (4 runs each) and smp 4, 16 with lfsleep=0.
+
+**Real hardware** (not done: only QEMU/KVM available here).  To check on a machine: boot with `lfsleep=1 init=/lfstress`
+(must print `lfstress PASSED`, then `no leaks`), repeat several times, then compare `init=/wk` with `lfsleep=0` and `=1`
+(`wkmask=N` limits the CPUs used).  Only if it passes many times and wins at the real CPU count should the default change.

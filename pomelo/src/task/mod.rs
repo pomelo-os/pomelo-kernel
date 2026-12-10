@@ -666,8 +666,45 @@ static TABLE: Spinlock<BTreeMap<u32, Arc<Process>>> = Spinlock::new(BTreeMap::ne
 static THREADS: Spinlock<BTreeMap<u32, Arc<Thread>>> = Spinlock::new(BTreeMap::new());
 /// The run queue, ordered by (virtual runtime, arrival number): the first entry that may run on the CPU is picked.
 /// With `sched=rr` the virtual runtime part is always 0, so the order is plain first-in first-out.
-static RUNQ: Spinlock<BTreeMap<(u64, u64), Arc<Thread>>> = Spinlock::new(BTreeMap::new());
-static RQ_SEQ: AtomicU64 = AtomicU64::new(0);
+///
+/// Split into one queue per CPU ("shard", picked by the CPU the thread ran on last) under `lfsleep=1`, so that wake-ups
+/// and picks on different CPUs do not fight for one lock; without it everything lives in shard 0, as before.  A CPU
+/// picks from its own shard first, then takes from the others (nothing waits while another CPU has work for it).
+struct Shard {
+    q: Spinlock<BTreeMap<(u64, u64), Arc<Thread>>>,
+    /// Entries, counted before an insert and after a removal: a lock-free "is it empty" test that never misses an insert in flight.
+    len: AtomicUsize,
+    /// Smallest virtual runtime queued here (u64::MAX when empty); written with the lock held.
+    minvr: AtomicU64,
+    seq: AtomicU64,
+}
+static RUNQ: [crate::sync::CacheAligned<Shard>; MAX_CPUS] = [const {
+    crate::sync::CacheAligned(Shard {
+        q: Spinlock::new(BTreeMap::new()),
+        len: AtomicUsize::new(0),
+        minvr: AtomicU64::new(u64::MAX),
+        seq: AtomicU64::new(0),
+    })
+}; MAX_CPUS];
+
+fn rq_empty() -> bool {
+    RUNQ[..smp::online()].iter().all(|s| s.len.load(Ordering::Acquire) == 0)
+}
+fn rq_len() -> usize {
+    RUNQ[..smp::online()].iter().map(|s| s.len.load(Ordering::Relaxed)).sum()
+}
+fn rq_clear() {
+    for s in RUNQ.iter() {
+        s.q.lock().clear();
+        s.len.store(0, Ordering::Relaxed);
+        s.minvr.store(u64::MAX, Ordering::Relaxed);
+    }
+}
+/// The smallest virtual runtime queued anywhere.
+fn rq_min_vr() -> Option<u64> {
+    let m = RUNQ[..smp::online()].iter().map(|s| s.minvr.load(Ordering::Relaxed)).min()?;
+    (m != u64::MAX).then_some(m)
+}
 /// The thread each CPU is running (one slot per CPU, only touched with the big kernel lock held).
 static CURRENT: [crate::sync::CacheAligned<Spinlock<Option<Arc<Thread>>>>; MAX_CPUS] =
     [const { crate::sync::CacheAligned(Spinlock::new(None)) }; MAX_CPUS];
@@ -830,7 +867,7 @@ fn enqueue(t: Arc<Thread>) {
 
 /// Is nothing waiting for a CPU?
 pub fn runq_is_empty() -> bool {
-    RUNQ.lock().is_empty()
+    rq_empty()
 }
 
 /// Insert `t` into the run queue unless it is queued already.
@@ -843,8 +880,12 @@ fn runq_push(t: &Arc<Thread>) {
 /// Insert `t` into the run queue (its `queued` flag is set already).
 fn runq_insert(t: &Arc<Thread>) {
     let vr = if sched::fair() { t.vr.load(Ordering::Relaxed) } else { 0 };
-    let seq = RQ_SEQ.fetch_add(1, Ordering::Relaxed);
-    RUNQ.lock().insert((vr, seq), t.clone());
+    let sh = &RUNQ[if lf() { t.last_cpu.load(Ordering::Relaxed) as usize % smp::online() } else { 0 }];
+    sh.len.fetch_add(1, Ordering::AcqRel);
+    let mut q = sh.q.lock();
+    let seq = sh.seq.fetch_add(1, Ordering::Relaxed);
+    q.insert((vr, seq), t.clone());
+    sh.minvr.store(q.keys().next().map_or(u64::MAX, |k| k.0), Ordering::Relaxed);
 }
 
 /// Per-CPU hand-off slot (`lfsleep=1`): a waker that finds an idle CPU puts the woken thread here instead of into the
@@ -939,7 +980,7 @@ fn runq_has_for(cpu: usize) -> bool {
     if MB_FULL[cpu].load(Ordering::Acquire) {
         return true;
     }
-    RUNQ.lock().values().any(|t| t.affinity.test(cpu) && pm_may_run(t) && ctx_saved(t, cpu))
+    RUNQ[..smp::online()].iter().any(|s| s.len.load(Ordering::Acquire) != 0 && s.q.lock().values().any(|t| t.affinity.test(cpu) && pm_may_run(t) && ctx_saved(t, cpu)))
 }
 
 /// A pick on `cpu` saw `v` as the smallest virtual runtime in the queue: advance the scheduler clock.  The clock may only
@@ -966,16 +1007,29 @@ fn pop_runnable(cpu: usize) -> Option<Arc<Thread>> {
     {
         return Some(t);
     }
-    let mut q = RUNQ.lock();
-    let key = *q.iter().find(|(_, t)| t.affinity.test(cpu) && pm_may_run(t) && ctx_saved(t, cpu))?.0;
-    if sched::fair()
-        && let Some((&(v, _), _)) = q.iter().next()
-    {
-        advance_min_vr(cpu, v);
+    // Own shard first, then the others in turn (all but shard 0 are empty without `lfsleep`).
+    let online = smp::online();
+    for i in 0..online {
+        let sh = &RUNQ[(cpu + i) % online];
+        if sh.len.load(Ordering::Acquire) == 0 {
+            continue;
+        }
+        let mut q = sh.q.lock();
+        let Some(key) = q.iter().find(|(_, t)| t.affinity.test(cpu) && pm_may_run(t) && ctx_saved(t, cpu)).map(|(k, _)| *k) else {
+            continue;
+        };
+        if sched::fair()
+            && let Some(v) = rq_min_vr()
+        {
+            advance_min_vr(cpu, v);
+        }
+        let t = q.remove(&key)?;
+        sh.minvr.store(q.keys().next().map_or(u64::MAX, |k| k.0), Ordering::Relaxed);
+        sh.len.fetch_sub(1, Ordering::AcqRel);
+        t.queued.store(false, Ordering::Release);
+        return Some(t);
     }
-    let t = q.remove(&key)?;
-    t.queued.store(false, Ordering::Release);
-    Some(t)
+    None
 }
 
 /// `Thread::ctx_rsp` while the thread is on its way out of a CPU (`lfsleep`): its registers are not saved yet, so no
@@ -1566,7 +1620,7 @@ pub fn tick_quiet(tf: &mut TrapFrame) -> bool {
         return false;
     }
     let Some(t) = cur().try_lock().and_then(|g| g.as_ref().cloned()) else { return false };
-    if !t.affinity.test(cpu) || MB_FULL[cpu].load(Ordering::Acquire) || !RUNQ.try_lock().is_some_and(|q| q.is_empty()) || !DEAD.try_lock().is_some_and(|d| d.is_empty()) {
+    if !t.affinity.test(cpu) || MB_FULL[cpu].load(Ordering::Acquire) || !rq_empty() || !DEAD.try_lock().is_some_and(|d| d.is_empty()) {
         return false;
     }
     if !t.state.try_lock().is_some_and(|s| *s == ThreadState::Runnable) || !signal::fast_return_ok(&t, tf) {
@@ -1723,7 +1777,7 @@ pub fn dump_threads() {
             crate::println!("cpu {c}: current {:?} idle {idle} kicked {}", cur, KICKED[c].load(Ordering::Relaxed));
         }
     }
-    crate::println!("runq len {}", RUNQ.try_lock().map_or(usize::MAX, |q| q.len()));
+    crate::println!("runq len {}", rq_len());
     crate::println!("{} threads:", threads.len());
     for t in threads.iter().take(80) {
         let st = match t.state.try_lock().map(|s| *s) {
@@ -2289,7 +2343,7 @@ pub fn run_init(path: &str) -> Result<ExitStatus, Errno> {
     }
     let status = INIT_STATUS.lock().take().expect("scheduler returned without init exiting");
     // Tear down whatever is left so the leak check sees a quiescent system.
-    RUNQ.lock().clear();
+    rq_clear();
     futex::reset();
     crate::fs::socket::reset();
     crate::fs::POLL_WQ.reset();
