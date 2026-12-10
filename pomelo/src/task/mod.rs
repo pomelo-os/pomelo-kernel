@@ -687,11 +687,16 @@ static RUNQ: [crate::sync::CacheAligned<Shard>; MAX_CPUS] = [const {
     })
 }; MAX_CPUS];
 
+/// Shards in use: every CPU the machine has, not the number online right now (that drops to 1 while the others restart
+/// after a system sleep, and a queued thread must not become invisible meanwhile).
+fn nshards() -> usize {
+    smp::present().clamp(1, MAX_CPUS)
+}
 fn rq_empty() -> bool {
-    RUNQ[..smp::online()].iter().all(|s| s.len.load(Ordering::Acquire) == 0)
+    RUNQ[..nshards()].iter().all(|s| s.len.load(Ordering::Acquire) == 0)
 }
 fn rq_len() -> usize {
-    RUNQ[..smp::online()].iter().map(|s| s.len.load(Ordering::Relaxed)).sum()
+    RUNQ[..nshards()].iter().map(|s| s.len.load(Ordering::Relaxed)).sum()
 }
 fn rq_clear() {
     for s in RUNQ.iter() {
@@ -702,7 +707,7 @@ fn rq_clear() {
 }
 /// The smallest virtual runtime queued anywhere.
 fn rq_min_vr() -> Option<u64> {
-    let m = RUNQ[..smp::online()].iter().map(|s| s.minvr.load(Ordering::Relaxed)).min()?;
+    let m = RUNQ[..nshards()].iter().map(|s| s.minvr.load(Ordering::Relaxed)).min()?;
     (m != u64::MAX).then_some(m)
 }
 /// The thread each CPU is running (one slot per CPU, only touched with the big kernel lock held).
@@ -880,7 +885,7 @@ fn runq_push(t: &Arc<Thread>) {
 /// Insert `t` into the run queue (its `queued` flag is set already).
 fn runq_insert(t: &Arc<Thread>) {
     let vr = if sched::fair() { t.vr.load(Ordering::Relaxed) } else { 0 };
-    let sh = &RUNQ[if lf() { t.last_cpu.load(Ordering::Relaxed) as usize % smp::online() } else { 0 }];
+    let sh = &RUNQ[if lf() { t.last_cpu.load(Ordering::Relaxed) as usize % nshards() } else { 0 }];
     sh.len.fetch_add(1, Ordering::AcqRel);
     let mut q = sh.q.lock();
     let seq = sh.seq.fetch_add(1, Ordering::Relaxed);
@@ -980,7 +985,7 @@ fn runq_has_for(cpu: usize) -> bool {
     if MB_FULL[cpu].load(Ordering::Acquire) {
         return true;
     }
-    RUNQ[..smp::online()].iter().any(|s| s.len.load(Ordering::Acquire) != 0 && s.q.lock().values().any(|t| t.affinity.test(cpu) && pm_may_run(t) && ctx_saved(t, cpu)))
+    RUNQ[..nshards()].iter().any(|s| s.len.load(Ordering::Acquire) != 0 && s.q.lock().values().any(|t| t.affinity.test(cpu) && pm_may_run(t) && ctx_saved(t, cpu)))
 }
 
 /// A pick on `cpu` saw `v` as the smallest virtual runtime in the queue: advance the scheduler clock.  The clock may only
@@ -1008,7 +1013,7 @@ fn pop_runnable(cpu: usize) -> Option<Arc<Thread>> {
         return Some(t);
     }
     // Own shard first, then the others in turn (all but shard 0 are empty without `lfsleep`).
-    let online = smp::online();
+    let online = nshards();
     for i in 0..online {
         let sh = &RUNQ[(cpu + i) % online];
         if sh.len.load(Ordering::Acquire) == 0 {

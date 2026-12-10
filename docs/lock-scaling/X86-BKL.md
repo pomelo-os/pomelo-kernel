@@ -336,3 +336,21 @@ smp 1, 4 and 16 with lfsleep=1 (4 runs each) and smp 4, 16 with lfsleep=0.
 (smp 16: median of 3.)  Break-even is around 4 to 8 CPUs; below that it loses on condvar, futex and barrier, and barrier
 loses at every size.  A default of "on from 8 CPUs up" would fit these numbers, but only after the real-hardware check.
 Not yet explained: why futex at 2 CPUs is 3.4x slower with `lfsleep=1`.
+
+### 11.10 Default: `lfsleep` on from 8 CPUs
+
+With no `lfsleep=` on the command line the switch is now on when 8 or more CPUs are online at boot and off below that;
+`lfsleep=1` / `lfsleep=0` still force it.  The run queue shards cover every CPU the machine has (`present`, not
+`online`, which drops to 1 while the other CPUs restart after a system sleep).  Not tested: suspend/resume with
+`lfsleep` on, and real hardware (see §11.9).
+
+Default boot (no argument), k ops/s, median of 3, all clean:
+
+| smp | condvar | futex | pipe | ring | barrier |
+|---|---|---|---|---|---|
+| 16 | 1722 | 7475 | 966 | 365 | 408 |
+| 8 | 1044 | 4311 | 748 | 356 | 390 |
+| 4 | 670 | 715 | 520 | 245 | 509 |
+| 2 | 929 | 4465 | 295 | 292 | 691 |
+
+`lfstress` with the default: PASSED, no leaks, smp 4, 8 and 16 (3 runs each).

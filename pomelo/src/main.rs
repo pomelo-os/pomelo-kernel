@@ -392,9 +392,14 @@ fn boot_main(boot: arch::pvh::BootInfo) -> ! {
     if boot.arg("tickfast") == Some("0") || boot.arg("nofast").is_some() {
         task::TICK_QUIET_OFF.store(true, core::sync::atomic::Ordering::Relaxed);
     }
-    if boot.arg("lfsleep") == Some("1") {
-        task::LF_SLEEP.store(true, core::sync::atomic::Ordering::Relaxed);
-    }
+    // Sleeping without the big lock pays off from about 8 CPUs up (docs/lock-scaling/X86-BKL.md 11.9): that is the default;
+    // `lfsleep=1` / `lfsleep=0` force it on / off.
+    let lf = match boot.arg("lfsleep") {
+        Some("1") => true,
+        Some("0") => false,
+        _ => arch::smp::online() >= 8,
+    };
+    task::LF_SLEEP.store(lf, core::sync::atomic::Ordering::Relaxed);
     if boot.arg("nofast").is_some() {
         syscall::fast::DISABLED.store(true, core::sync::atomic::Ordering::Relaxed);
     }
