@@ -36,7 +36,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, AtomicU64, Ordering};
 use signal::{SigActions, SigMask};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -344,6 +344,9 @@ pub struct Thread {
     /// A wake-up arrived from code running without the big kernel lock while the thread was not (yet) blocked:
     /// the next `block` returns at once instead of losing it.
     wake_token: AtomicBool,
+    /// Set while this thread sleeps (or is about to) in a lock-free system call (`lfsleep=1`): it may be switched in
+    /// without the big kernel lock held, any other thread needs the lock before it is switched in.
+    lf_sleep: AtomicBool,
     /// The thread is on the run queue (a lock-free `wake` and the scheduler's own re-queueing of a thread that was
     /// woken while it was still switching out must not queue it twice).
     queued: AtomicBool,
@@ -535,6 +538,9 @@ impl Thread {
         self.wake_at.store(deadline.unwrap_or(0), Ordering::Relaxed);
         if let Some(d) = deadline.filter(|d| d & pic::FINE != 0) {
             hr::arm(d & !pic::FINE);
+        }
+        if lf() {
+            self.ctx_rsp.store(CTX_UNSAVED, Ordering::Release); // before a waker can queue us: see `ctx_saved`
         }
         {
             let mut st = self.state.lock();
@@ -752,8 +758,9 @@ pub fn wake(t: &Arc<Thread>) {
         runq_push(t);
         drop(state);
         kick_idle(&t.affinity.load(), pre);
-    } else if !crate::sync::bkl::held() {
-        // Without the big lock the thread may be between "registered on a wait queue" and "blocked".
+    } else if !crate::sync::bkl::held() || t.lf_sleep.load(Ordering::Acquire) {
+        // Without the big lock the thread may be between "registered on a wait queue" and "blocked".  A thread that
+        // sleeps lock-free (`lfsleep`) can be in that window while a waker holds the lock, too.
         t.wake_token.store(true, Ordering::Relaxed);
     }
 }
@@ -801,7 +808,7 @@ fn runq_push(t: &Arc<Thread>) {
 
 /// Is there a queued thread that may run on `cpu`?
 fn runq_has_for(cpu: usize) -> bool {
-    RUNQ.lock().values().any(|t| t.affinity.test(cpu) && pm_may_run(t))
+    RUNQ.lock().values().any(|t| t.affinity.test(cpu) && pm_may_run(t) && ctx_saved(t, cpu))
 }
 
 /// A pick on `cpu` saw `v` as the smallest virtual runtime in the queue: advance the scheduler clock.  The clock may only
@@ -824,7 +831,7 @@ fn advance_min_vr(cpu: usize, v: u64) {
 /// The queued thread with the smallest virtual runtime that may run on `cpu`.
 fn pop_runnable(cpu: usize) -> Option<Arc<Thread>> {
     let mut q = RUNQ.lock();
-    let key = *q.iter().find(|(_, t)| t.affinity.test(cpu) && pm_may_run(t))?.0;
+    let key = *q.iter().find(|(_, t)| t.affinity.test(cpu) && pm_may_run(t) && ctx_saved(t, cpu))?.0;
     if sched::fair()
         && let Some((&(v, _), _)) = q.iter().next()
     {
@@ -833,6 +840,31 @@ fn pop_runnable(cpu: usize) -> Option<Arc<Thread>> {
     let t = q.remove(&key)?;
     t.queued.store(false, Ordering::Release);
     Some(t)
+}
+
+/// `Thread::ctx_rsp` while the thread is on its way out of a CPU (`lfsleep`): its registers are not saved yet, so no
+/// other CPU may switch to it.  Under the big lock nobody could pop it before the save; without the lock they can.
+const CTX_UNSAVED: u64 = 1;
+/// The thread `schedule` on each CPU is switching away from (it may pick it again at once: no switch, nothing to save).
+static SELF_OUT: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
+#[inline]
+fn ctx_saved(t: &Arc<Thread>, cpu: usize) -> bool {
+    t.ctx_rsp.load(Ordering::Acquire) != CTX_UNSAVED || Arc::as_ptr(t) as usize == SELF_OUT[cpu].load(Ordering::Relaxed)
+}
+
+/// `lfsleep=1` on the kernel command line: `FUTEX_WAIT` on a private futex queues and sleeps without the big kernel
+/// lock (see `futex::wait_lf`).  Off by default: with it off, no code below behaves differently.
+pub static LF_SLEEP: AtomicBool = AtomicBool::new(false);
+#[inline]
+pub fn lf() -> bool {
+    LF_SLEEP.load(Ordering::Relaxed)
+}
+/// Take the big lock unless this CPU holds it already (the idle loop and `schedule` may run without it under `lfsleep`).
+#[inline]
+fn need_bkl() {
+    if !crate::sync::bkl::held() {
+        crate::sync::bkl::lock();
+    }
 }
 
 /// A reschedule IPI is on its way to this busy CPU (set by the waker, cleared when the CPU enters `schedule`).
@@ -1056,6 +1088,9 @@ fn idle_loop() -> ! {
         let next = pop_runnable(cpu);
         if let Some(next) = next {
             // Resume a thread; we come back here when a thread on this CPU has nothing else to run.
+            if lf() && !next.lf_sleep.load(Ordering::Acquire) {
+                need_bkl(); // a thread that sleeps under the lock expects it to be held when it resumes
+            }
             let next_rsp = switch_in(&next);
             *cur().lock() = Some(next);
             unsafe { trap::context_switch(IDLE_RSP[cpu].as_ptr(), next_rsp) };
@@ -1064,6 +1099,7 @@ fn idle_loop() -> ! {
         // USB enumeration, hub walks and new disks (drivers/usb: `work`): too slow for the tick, so an idle CPU does
         // it, giving the big lock up whenever another CPU wants it.
         if crate::drivers::usb::work_wanted(cpu) && crate::drivers::usb::work_enter() {
+            need_bkl();
             crate::sync::bkl::note(0x10fd);
             crate::drivers::usb::work();
             crate::drivers::usb::work_leave();
@@ -1073,6 +1109,7 @@ fn idle_loop() -> ! {
         }
         // Boot log on the stick's ESP (bootlog.rs): a few sectors every 2 s, from an idle CPU.
         if crate::bootlog::work_wanted() && (cpu != 0 || crate::arch::smp::online() == 1) {
+            need_bkl();
             crate::sync::bkl::note(0x10fe);
             crate::bootlog::work();
             crate::sync::bkl::note(0x10ff);
@@ -1080,21 +1117,28 @@ fn idle_loop() -> ! {
         }
         // Background prefetch of big files (fs/prefetch.rs): without the big lock, one CPU at a time.
         if crate::fs::prefetch::pending() && crate::fs::prefetch::enter() {
-            crate::sync::bkl::unlock();
+            let held = crate::sync::bkl::held();
+            if held {
+                crate::sync::bkl::unlock();
+            }
             let more = crate::fs::prefetch::run_one();
-            crate::sync::bkl::lock();
+            if held {
+                crate::sync::bkl::lock();
+            }
             crate::fs::prefetch::leave();
             if more {
                 continue;
             }
         }
-        if cpu == 0 {
+        if cpu == 0 && (!lf() || crate::fs::ramfs::writeback_due()) {
+            need_bkl();
             crate::fs::ramfs::maybe_writeback(); // idle time is the moment to push dirty data out
         }
         if crate::net::busy() {
             // A socket call is waiting for the network, which raises no interrupts: look at the NIC again at
             // once instead of halting until the next tick.  The lock is released between two looks (the thread
             // that makes progress possible may be waiting for it) and interrupts get through meanwhile.
+            need_bkl();
             crate::net::poll();
             crate::drivers::devhost::on_tick();
             crate::sync::bkl::unlock();
@@ -1104,7 +1148,9 @@ fn idle_loop() -> ! {
         }
         // Halt with the lock released; wake-ups send an IPI because IDLE is set.
         IDLE[cpu].store(true, Ordering::Release);
-        crate::sync::bkl::unlock();
+        if crate::sync::bkl::held() {
+            crate::sync::bkl::unlock();
+        }
         // Atomically enable interrupts and halt; ticks and IPIs wake us.  Only come back for the big lock when there is a
         // reason: the local timer's tick on an application processor has nothing to do for an idle CPU, and with many
         // CPUs (or virtual CPUs the host preempts) taking the lock on every tick makes them convoy on it.
@@ -1122,7 +1168,9 @@ fn idle_loop() -> ! {
             crate::diag::kt(crate::diag::KT_IDLE, 0, 0, idle_since, 0, 0);
         }
         idle_adapt(cpu, cpu::rdtsc().wrapping_sub(idle_since));
-        crate::sync::bkl::lock();
+        if !lf() {
+            crate::sync::bkl::lock(); // with `lfsleep` the lock is taken only when something below needs it
+        }
         crate::sync::bkl::note(0x10ff); // idle (diag: vec:255)
         IDLE[cpu].store(false, Ordering::Release);
         KICKED[cpu].store(false, Ordering::Release);
@@ -1238,6 +1286,10 @@ pub fn schedule() {
 
     let prev = cur().lock().take();
     if let Some(t) = &prev {
+        if lf() {
+            SELF_OUT[cpu].store(Arc::as_ptr(t) as usize, Ordering::Relaxed);
+            t.ctx_rsp.store(CTX_UNSAVED, Ordering::Release); // queued below: nobody may switch to it before the save
+        }
         // Charge the process, the thread, the CPU and the thread's virtual runtime *before* it is queued again.
         account_slice(t, cpu);
         match *t.state.lock() {
@@ -1255,16 +1307,22 @@ pub fn schedule() {
         }
     }
     let next = pop_runnable(cpu);
+    SELF_OUT[cpu].store(0, Ordering::Relaxed);
     if let (Some(t), Some(n)) = (&prev, &next)
         && Arc::ptr_eq(t, n)
     {
         sched::cpu_enter(cpu, t.vr.load(Ordering::Relaxed), sched::weight(t.nice.load(Ordering::Relaxed), t.policy.load(Ordering::Relaxed)), t.on_since.load(Ordering::Relaxed));
         *cur().lock() = next;
         // Nothing else to run: let CPUs that wait for the kernel lock in (this thread may be waiting for them).
-        crate::sync::bkl::yield_now();
+        if !lf() || crate::sync::bkl::held() {
+            crate::sync::bkl::yield_now();
+        }
         return;
     }
 
+    if lf() && next.as_ref().is_some_and(|n| !n.lf_sleep.load(Ordering::Acquire)) {
+        need_bkl(); // switching to a thread that expects the lock (it slept under it)
+    }
     let save_slot: *mut u64 = match &prev {
         Some(t) => {
             unsafe { crate::arch::xsave::save(&*t.fpu.get()) };
@@ -1582,6 +1640,7 @@ fn new_thread(tid: u32, proc: Arc<Process>, parent: Option<&Thread>) -> Result<A
             m
         }),
         wake_token: AtomicBool::new(false),
+        lf_sleep: AtomicBool::new(false),
         queued: AtomicBool::new(false),
         last_sys: AtomicU32::new(0),
         block_site: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),

@@ -392,6 +392,9 @@ fn boot_main(boot: arch::pvh::BootInfo) -> ! {
     if boot.arg("tickfast") == Some("0") || boot.arg("nofast").is_some() {
         task::TICK_QUIET_OFF.store(true, core::sync::atomic::Ordering::Relaxed);
     }
+    if boot.arg("lfsleep") == Some("1") {
+        task::LF_SLEEP.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
     if boot.arg("nofast").is_some() {
         syscall::fast::DISABLED.store(true, core::sync::atomic::Ordering::Relaxed);
     }

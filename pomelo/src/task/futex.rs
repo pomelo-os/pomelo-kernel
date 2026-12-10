@@ -119,6 +119,47 @@ pub fn wake(p: &Arc<Process>, uaddr: u64, count: u32, private: bool) -> u64 {
     }
 }
 
+/// `FUTEX_WAIT` on a private futex without the big kernel lock (`lfsleep=1`): queue the thread and sleep.  `None` =
+/// nothing happened (page not present, signal pending, ...), the caller runs the normal path, which also produces
+/// every error and restart.  `Some(Err(EAGAIN))`: the word differs.  The word is checked and the thread queued under
+/// the bucket lock, which the lock-free `wake_private` takes as well, so a wake-up cannot slip between the two.
+pub fn wait_lf(p: &Arc<Process>, uaddr: u64, expected: u32) -> Option<Result<(), Errno>> {
+    let me = current_thread();
+    let k = (Arc::as_ptr(p) as u64, uaddr);
+    {
+        let mut table = WAITERS[bucket_of(k)].lock();
+        let mut raw = [0u8; 4];
+        let present = p.mm.read().as_ref().is_some_and(|mm| mm.copy_in_present(uaddr, &mut raw));
+        if !present {
+            return None;
+        }
+        if u32::from_le_bytes(raw) != expected {
+            return Some(Err(EAGAIN));
+        }
+        if signal::pending() {
+            return None;
+        }
+        me.futex_woken.store(false, Ordering::Relaxed);
+        me.lf_sleep.store(true, Ordering::Release);
+        table.entry(k).or_default().push(me.clone());
+    }
+    loop {
+        me.block(None);
+        if me.futex_woken.load(Ordering::Relaxed) {
+            me.lf_sleep.store(false, Ordering::Release);
+            return Some(Ok(()));
+        }
+        if signal::pending() {
+            remove_waiter(&me);
+            me.lf_sleep.store(false, Ordering::Release);
+            if me.futex_woken.load(Ordering::Relaxed) {
+                return Some(Ok(())); // woken just before we left the queue
+            }
+            return None; // the normal path reports the signal (EINTR / restart) as it always did
+        }
+    }
+}
+
 /// Wake up to `count` waiters of a *private* futex without the big kernel lock (no address-space access needed).
 pub fn wake_private(p: &Arc<Process>, uaddr: u64, count: u32) -> Option<u64> {
     if uaddr % 4 != 0 {

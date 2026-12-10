@@ -157,6 +157,12 @@ fn run(me: &Arc<Thread>, tf: &TrapFrame) -> Option<u64> {
             let cmd = a1 & !(128 | 256);
             if a1 & 128 != 0 && (cmd == 1 || cmd == 10) && a0 < crate::mm::vm::USER_MAX {
                 crate::task::futex::wake_private(p, a0, a2 as u32)
+            } else if crate::task::lf() && a1 & 128 != 0 && (cmd == 0 || cmd == 9) && tf.r10 == 0 && a0 % 4 == 0 && a0 < crate::mm::vm::USER_MAX {
+                // FUTEX_WAIT / WAIT_BITSET without a timeout on a private futex: queue and sleep without the lock (`lfsleep=1`).
+                match crate::task::futex::wait_lf(p, a0, a2 as u32)? {
+                    Ok(()) => Some(0),
+                    Err(e) => Some(-(e.0 as i64) as u64),
+                }
             } else {
                 None
             }

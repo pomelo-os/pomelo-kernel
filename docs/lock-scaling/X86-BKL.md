@@ -189,3 +189,43 @@ Of 5.21 M `FUTEX_WAIT` calls under the lock in one run, 4.69 M (90 %) returned `
 
 ### 10.4 Conclusion
 The limit is that a thread that goes to sleep takes the big lock to queue itself and to switch out (`futex::wait`, `block`, `schedule`, `switch_in`, idle loop).  Scaling past about 4 CPUs for blocking wake-up pairs needs that path to run without the big lock, which means the scheduler entry points and the idle loop can no longer assume it is held.  Not done; not measured on real hardware; one run per BKL table.
+
+## 11. `lfsleep=1`: private `FUTEX_WAIT` that queues and sleeps without the big lock (experimental, off by default)
+Section 10 found that the sleeping side of a wake-up pair takes the big lock to queue itself and to switch out.  This section describes a prototype that removes the lock from that path for one system call, and what it measured.  It is **off by default**; with `lfsleep=1` on the kernel command line it is on.  With it off, throughput is unchanged (smp 16, k ops/s, 3 runs, plain build, before/after the patch: condvar 648/665, futex 744/735, pipe 473/474, ring 255/252, barrier 444/440).
+
+### 11.1 The change
+* `syscall/fast.rs` (202): `FUTEX_WAIT` / `FUTEX_WAIT_BITSET` with `FUTEX_PRIVATE_FLAG`, no timeout, aligned address calls `futex::wait_lf`.  `None` means nothing happened and the normal path runs (page not present, signal pending); the check and the queueing happen under one bucket lock, so no wake-up can fall between them; an unequal word returns `EAGAIN`.  A signal that interrupts the sleep leaves the queue and returns `None`, so the normal path reports `EINTR` / restarts exactly as before.
+* `futex::wait_lf`: under the bucket spinlock (the one the lock-free `wake_private` takes) read the word with `copy_in_present` under the shared `mm` lock, compare, queue the thread, mark it `lf_sleep`; then `block(None)` until `futex_woken`.
+* `schedule()` and the idle loop no longer assume that the big lock is held (only with `lfsleep`): a thread that sleeps lock-free (`Thread::lf_sleep`) can be switched in without the lock, any other thread needs it first (`need_bkl()` before the switch), and the idle loop takes the lock only for the work that needs it (USB, boot log, prefetch, the writeback of CPU 0 when due, a busy NIC) and no longer takes it after every halt.  `bkl_leave_user` already releases the lock only if the CPU holds it, so a lock-free sleeper that is woken by a CPU that holds the lock returns to user mode correctly.
+* `wake()` also leaves `wake_token` for a thread in `lf_sleep` when the waker holds the big lock (before, only a lock-free waker did): a locked waker used to be excluded from the window between "queued" and "blocked" because the sleeper held the lock.
+
+### 11.2 A race that the lock used to hide
+First version: double fault in `context_switch` with `rsp = 0`.  A woken thread was queued before the CPU that was switching it out had saved its registers, and an idle CPU (now without the lock) popped it.  Under the big lock nobody could pop it before the switch-out finished.  Fix: with `lfsleep`, `block()` and `schedule()` set `Thread::ctx_rsp` to the marker `CTX_UNSAVED` before the thread can be queued (the assembly stores the real value when it saves), `pop_runnable` and `runq_has_for` skip such threads, except the thread that `schedule` on this CPU is switching away from (it may be picked again at once, nothing to save).  A thread skipped in that short window stays in the queue until a CPU looks again (the switching CPU does, right after its save).
+
+### 11.3 Results (same binary, `lfsleep=0` against `=1`, median of 3, k ops/s)
+| smp | phase | off | on | on / off | Linux (section 10) |
+|---|---|---|---|---|---|
+| 16 | futex (pairs) | 735 | 3695 | 5.03 | 993 |
+| 16 | ring | 252 | 380 | 1.50 | 107 |
+| 16 | pipe (blocking `read` not covered) | 474 | 472 | 1.00 | 866 |
+| 16 | condvar | 665 | 416 | 0.63 | 929 |
+| 16 | barrier | 440 | 282 | 0.64 | 150 |
+| 4 | futex | 680 | 1262 | 1.85 | 223 |
+| 4 | ring | 250 | 377 | 1.51 | 105 |
+| 4 | condvar | 647 | 311 | 0.48 | 219 |
+| 4 | barrier | 492 | 316 | 0.64 | 121 |
+All 12 runs completed, `no leaks`, no panic.  With the switch on and `bklprof` (smp 16): ring 1.4 k and barrier 4.6 k big-lock acquisitions per 2 s (before 0.75 M and 1.68 M); the futex phases still show about 70 k lock acquisitions from the reschedule IPI (vector 241, 26-28 k cycles each, about 38 % of the time) that wakes an idle CPU.
+
+### 11.4 Why condvar and barrier get slower (counters per phase, smp 16, `lfsleep` off -> on)
+| phase | lock-free sleeps | IPIs sent | wake-ups served by the idle poll (no IPI) |
+|---|---|---|---|
+| condvar | 0 -> 667 k | 230 -> 56 k | 1.4 k -> 480 k |
+| barrier | 0 -> 721 k | 227 -> 3.3 k | 7.8 k -> 716 k |
+| futex | 0 -> 673 k | 227 -> 57 k | 1.9 k -> 471 k |
+| ring | 0 -> 712 k | 28.6 k -> 11.9 k | 248 k -> 704 k |
+With the switch off, condvar and barrier hardly ever sleep: a thread queues for the big lock, the partner changes the word meanwhile (section 10.3) and the call returns `EAGAIN`, so the threads effectively spin through system calls and that looks fast.  With it on, about one real sleep and wake-up per operation (condvar 0.87, barrier 1.3) goes through the whole sleep/wake path.  Most wake-ups are found by the idle poll, so IPIs are not the cost (barrier: 3.3 k IPIs and still slower).  The remaining cost is therefore in the wake-up path itself; suspected, not measured: `wake_key` calling `runq_push` and `kick_idle` (a scan over all CPUs) once per woken thread, and the global `RUNQ` `BTreeMap`.  Against Linux at smp 16 the switch on gives: barrier 277 k vs 150 k, futex 2.0-3.7 M vs 993 k, condvar 385-416 k vs 929 k (still 2.2-2.4 times slower).
+
+### 11.5 What was not done or checked
+* Only `wk` was run (futex, condvar, ring, barrier, pipe); signals during the sleep, `fork`/`exec`/`clone` while others sleep, several processes, shared futexes (not lock-free), real hardware, `PM` freeze, NUMA and more than 16 CPUs were not tested.  The lock-state rule (a thread that slept lock-free may resume with or without the lock) is new and has had little testing, which is why it stays off.
+* The blocking pipe `read` and other sleeping calls still take the lock; the `read` path is where pipe pairs lose against Linux (0.54).
+* Correction to sections 9 and 10: the kernel passes only the program name after `init=` to the program, so `wk` never received its thread count; it used `get_nprocs()` (the number of CPUs, at least 2).  That is what the tables describe (2 threads at smp 1, N threads at smp N); the arguments written in the notes were ignored.  This section reads `wkmask=N` from `/proc/cmdline` to run single phases (test program only, not committed).
