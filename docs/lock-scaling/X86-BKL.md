@@ -345,7 +345,7 @@ smp 1, 4 and 16 with lfsleep=1 (4 runs each) and smp 4, 16 with lfsleep=0.
 
 (smp 16: median of 3.)  Break-even is around 4 to 8 CPUs; below that it loses on condvar, futex and barrier, and barrier
 loses at every size.  A default of "on from 8 CPUs up" would fit these numbers, but only after the real-hardware check.
-Not yet explained: why futex at 2 CPUs is 3.4x slower with `lfsleep=1`.
+Why futex at 2 CPUs is slower with `lfsleep=1`: explained in §11.11 (the two settings do different work).
 
 ### 11.10 Default: `lfsleep` on from 8 CPUs
 
@@ -364,3 +364,20 @@ Default boot (no argument), k ops/s, median of 3, all clean:
 | 2 | 929 | 4465 | 295 | 292 | 691 |
 
 `lfstress` with the default: PASSED, no leaks, smp 4, 8 and 16 (3 runs each).
+
+### 11.11 Why futex at 2 CPUs is "slower" with `lfsleep=1`: `lfsleep=0` hardly sleeps there
+
+smp 2, KVM, `wk` with a context-switch count per phase (`ctxt` of `/proc/stat` before and after; test program only, not committed), 2 s per phase, one boot each, same kernel:
+
+| phase | lfsleep | ops/s | context switches | switches per op |
+|---|---|---|---|---|
+| futex | 0 | 4.14 M | 7.9 k | 0.001 |
+| futex | 1 | 0.83 M | 975 k | 0.59 |
+| condvar | 0 | 0.89 M | 3.9 k | 0.002 |
+| condvar | 1 | 0.47 M | 918 k | 0.97 |
+| pipe | 0 | 0.27 M | 480 k | 0.89 |
+| pipe | 1 | 0.35 M | 693 k | 1.00 |
+
+With `lfsleep=0`, futex and condvar threads at 2 CPUs almost never sleep: a `FUTEX_WAIT` waits for the big lock, the partner changes the word meanwhile and the call returns `EAGAIN` (the mechanism of §11.4), so the pair spins through system calls.  With `lfsleep=1` every operation is a real sleep and wake-up, so the two settings do not do the same work and the ratio (5 to 6 times in this run, 3.4 in the earlier table; the runs differ by about 10 %) compares a spin loop with a sleep/wake cycle.  The pipe phase, where both settings really sleep (0.9 to 1.0 switches per op), shows `lfsleep=1` ahead (1.29 times).  The cost of one real sleep and wake-up with `lfsleep=1` at 2 CPUs is about 2 us of wall time per switch (975 k switches in 2 s on 2 CPUs).
+
+It is not the idle CPU waking up: with `idle.poll=0` (halt at once) `lfsleep=1` gets worse (futex 0.43 M, condvar 0.08 M) and with 200 us (default) or 2000 us it stays at 0.77 to 0.98 M futex, so the spin window is not what limits it.  Not measured: Linux at smp 2 (whether it sleeps on this workload), and where the 2 us go inside the sleep/wake path.  That is why the default stays "off below 8 CPUs": at small CPU counts the lock-free sleep is paid for with real sleeps that the locked path avoids by accident.
