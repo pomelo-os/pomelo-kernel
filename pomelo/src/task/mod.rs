@@ -128,7 +128,7 @@ pub struct Process {
     pub mm: RwSpinlock<Option<AddressSpace>>,
     /// CR3 value to load when a thread of this process runs.
     cr3: AtomicU64,
-    pub files: Spinlock<FdTable>,
+    pub files: RwSpinlock<FdTable>,
     pub cwd: Spinlock<String>,
     /// Path of the running executable and its arguments, for /proc.
     pub exe: Spinlock<String>,
@@ -611,6 +611,26 @@ impl WaitQueue {
         self.nwait.fetch_sub(1, Ordering::SeqCst);
     }
 
+    /// Sleep without the big lock (`lfsleep=1`) unless `ready()` holds.  The order is the reverse of `sleep`: register
+    /// first, then look at the condition.  A waker changes the state and then looks at `nwait` (both `SeqCst`), so either it
+    /// sees us registered and wakes us (a thread in the window before it blocks gets `wake_token`, see `wake`), or the
+    /// change happened before our look at the condition.  Returns whether `ready()` held.
+    pub fn sleep_lf_unless(&self, ready: impl FnOnce() -> bool) -> bool {
+        let me = current_thread();
+        me.lf_sleep.store(true, Ordering::Release);
+        self.nwait.fetch_add(1, Ordering::SeqCst);
+        self.waiters.lock().push(me.clone());
+        let r = ready();
+        if !r {
+            me.block(None);
+            lf_resumed();
+        }
+        self.waiters.lock().retain(|t| !Arc::ptr_eq(t, &me)); // keeps the buffer: no allocation for the next sleeper
+        self.nwait.fetch_sub(1, Ordering::SeqCst);
+        me.lf_sleep.store(false, Ordering::Release);
+        r
+    }
+
     pub fn wake_all(&self) {
         if !crate::sync::bkl::held() && crate::sync::bkl::busy() {
             WAKE_GEN.fetch_add(1, Ordering::SeqCst);
@@ -618,8 +638,21 @@ impl WaitQueue {
         if self.nwait.load(Ordering::SeqCst) == 0 {
             return;
         }
-        let waiters = core::mem::take(&mut *self.waiters.lock());
-        for t in &waiters {
+        // A few waiters (the common case) are moved to the stack: the list keeps its buffer, so that the next sleeper
+        // does not allocate (the kernel heap has one lock).  A long list is taken as a whole, as before.
+        let mut few: [Option<Arc<Thread>>; 4] = [None, None, None, None];
+        let mut many: Vec<Arc<Thread>> = Vec::new();
+        {
+            let mut w = self.waiters.lock();
+            if w.len() <= few.len() {
+                for (slot, t) in few.iter_mut().zip(w.drain(..)) {
+                    *slot = Some(t);
+                }
+            } else {
+                many = core::mem::take(&mut *w);
+            }
+        }
+        for t in few.iter().flatten().chain(many.iter()) {
             wake(t);
         }
     }
@@ -893,6 +926,7 @@ fn mailbox_take(cpu: usize) -> Option<Arc<Thread>> {
             return None;
         }
         while !ctx_saved(&t, cpu) {
+            crate::mm::tlb::poll(); // like every other wait: the CPU we wait for may wait for a shoot-down that needs our answer
             core::hint::spin_loop();
         }
     }
@@ -960,6 +994,13 @@ pub static LF_SLEEP: AtomicBool = AtomicBool::new(false);
 #[inline]
 pub fn lf() -> bool {
     LF_SLEEP.load(Ordering::Relaxed)
+}
+/// A thread that slept without the big lock (`lfsleep`) has been switched in: the CPU may still hold the lock for the thread
+/// that was switched out before it (the lock belongs to the CPU, not to a thread, and passes on with the switch).  Nothing
+/// that thread did needs it any more and this one runs without it, so drop it completely now.  Left held, a later
+/// `lock()` of this thread would nest, a single `unlock()` would leave the lock to a CPU that halts.
+pub fn lf_resumed() {
+    crate::sync::bkl::bkl_leave_user();
 }
 /// Take the big lock unless this CPU holds it already (the idle loop and `schedule` may run without it under `lfsleep`).
 #[inline]
@@ -1251,7 +1292,11 @@ fn idle_loop() -> ! {
         // Halt with the lock released; wake-ups send an IPI because IDLE is set.
         IDLE[cpu].store(true, Ordering::Release);
         if crate::sync::bkl::held() {
-            crate::sync::bkl::unlock();
+            if lf() {
+                crate::sync::bkl::bkl_leave_user(); // all levels: see `lf_resumed`
+            } else {
+                crate::sync::bkl::unlock();
+            }
         }
         // Atomically enable interrupts and halt; ticks and IPIs wake us.  Only come back for the big lock when there is a
         // reason: the local timer's tick on an application processor has nothing to do for an idle CPU, and with many
@@ -1383,7 +1428,23 @@ pub fn schedule() {
     RESCHED[cpu].store(false, Ordering::Relaxed);
     // Free threads that died earlier.  The caller, if it is dying itself, is
     // not on this list yet: its stack is still in use until the switch below.
-    let reaped = core::mem::take(&mut *DEAD.lock());
+    // Under `lfsleep` another CPU may run this before the dying thread's own CPU has switched away: its stack is free
+    // only once the switch saved the context (`ctx_rsp` no longer CTX_UNSAVED); until then it stays on the list.
+    let mut reaped = core::mem::take(&mut *DEAD.lock());
+    if lf() {
+        let mut keep = Vec::new();
+        let mut i = 0;
+        while i < reaped.len() {
+            if reaped[i].ctx_rsp.load(Ordering::Acquire) == CTX_UNSAVED {
+                keep.push(reaped.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        if !keep.is_empty() {
+            DEAD.lock().extend(keep);
+        }
+    }
     drop(reaped);
 
     let prev = cur().lock().take();
@@ -1775,7 +1836,7 @@ fn new_process(pid: u32, parent: Option<&Process>, mm: AddressSpace, files: FdTa
         job_event: Spinlock::new(None),
         cr3: AtomicU64::new(mm.root()),
         mm: RwSpinlock::new(Some(mm)),
-        files: Spinlock::new(files),
+        files: RwSpinlock::new(files),
         cwd: Spinlock::new(cwd),
         exe: Spinlock::new(parent.map_or_else(String::new, |p| p.exe.lock().clone())),
         comm: Spinlock::new(parent.map_or_else(String::new, |p| p.comm.lock().clone())),

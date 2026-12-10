@@ -307,7 +307,7 @@ fn user_out(me: &Thread, addr: u64, data: &[u8]) -> bool {
 /// What the file table holds for `fd` (the pipe is cloned so that closing the descriptor meanwhile is harmless:
 /// the file itself is never dropped here).
 fn lookup(me: &Thread, fd: u64) -> Option<FastKind> {
-    me.proc.files.lock().entry(fd).ok().and_then(|e| e.file.fast_kind())
+    me.proc.files.read().entry(fd).ok().and_then(|e| e.file.fast_kind())
 }
 
 fn read(me: &Thread, fd: u64, buf: u64, len: u64) -> Option<u64> {
@@ -319,20 +319,34 @@ fn read(me: &Thread, fd: u64, buf: u64, len: u64) -> Option<u64> {
         FastKind::Zero { readable: true, .. } if len <= ZEROS.len() => user_out(me, buf, &ZEROS[..len]).then_some(len as u64),
         FastKind::Null { readable: true, .. } => Some(0),
         FastKind::Ram(f) => ram_read(me, f, buf, len, None),
-        FastKind::PipeRead(pipe) if len <= SMALL => {
-            // Hold the address space (shared) across "check the destination, take the data, store it" so that the
-            // data cannot be lost to a destination that vanished in between.
-            let guard = me.proc.mm.read();
-            let mm = guard.as_ref()?;
-            if !mm.present(buf, len, true) {
+        FastKind::PipeRead(pipe) if len <= SMALL => loop {
+            {
+                // Hold the address space (shared) across "check the destination, take the data, store it" so that the
+                // data cannot be lost to a destination that vanished in between.
+                let guard = me.proc.mm.read();
+                let mm = guard.as_ref()?;
+                if !mm.present(buf, len, true) {
+                    return None;
+                }
+                let mut tmp = [0u8; SMALL];
+                if let Some(n) = pipe.try_read(&mut tmp[..len]) {
+                    let copied = mm.copy_out_present(buf, &tmp[..n]);
+                    debug_assert!(copied);
+                    return Some(n as u64);
+                }
+            } // the address space is not held while we sleep
+            // Empty: with `lfsleep=1` a blocking read sleeps here without the big lock; everything else (non-blocking,
+            // a pending signal, errors) is left to the normal path.
+            if !task::lf() || me.proc.files.read().entry(fd).ok()?.file.nonblock() {
                 return None;
             }
-            let mut tmp = [0u8; SMALL];
-            let n = pipe.try_read(&mut tmp[..len])?;
-            let copied = mm.copy_out_present(buf, &tmp[..n]);
-            debug_assert!(copied);
-            Some(n as u64)
-        }
+            if pipe.is_eof() {
+                return Some(0);
+            }
+            if !pipe.wait_readable_lf() {
+                return None;
+            }
+        },
         _ => None,
     }
 }

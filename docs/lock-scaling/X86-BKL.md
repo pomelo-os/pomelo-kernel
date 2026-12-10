@@ -256,3 +256,43 @@ Result (same kernel build, `lfsleep` 1 before / 1 now / 0, smp 16, median of 3 r
 | ring | 386 | 379 | 253 | 107 |
 | barrier | 285 | 406 | 433 | 150 |
 smp 4: condvar 341 -> 529 (off 629), futex 1361 -> 1367, ring 372 -> 351, barrier 322 -> 425 (off 480).  All 27 runs completed with `no leaks` and no panic; with `lfsleep=0` the numbers did not change.  So the regression of 11.3/11.4 is mostly gone (condvar -2 % and barrier -6 % against off at smp 16) while futex stays 4.9 times and ring 1.5 times faster than off.  Still behind Linux: condvar (624 against 929) and pipe (the blocking `read` is not lock-free yet).
+
+### 11.8 Lock-free blocking pipe read, allocator/files findings, stress test
+
+**Changes.** (1) `read` on an empty blocking pipe sleeps without the big lock under `lfsleep=1` (`Pipe::wait_readable_lf`,
+`WaitQueue::sleep_lf_unless`: queue first, then re-check the condition, so a wake-up cannot be lost).  (2) A lock profile
+showed the global heap lock was the next limit for the pipe workload: draining a pipe replaced its buffer with
+`VecDeque::new()`, so every write allocated again.  The buffer is now kept up to 4 KiB (`KEEP`), and `wake_all` keeps the
+waiter vector.  This also helps `lfsleep=0`.  (3) `Process.files` is an `RwSpinlock` (lookups are shared).
+
+**Bugs found by `lfstress`** (signals, EOF/O_NONBLOCK, fork+exec with sleepers, SIGKILL of sleeping threads, requeue,
+timeouts, four processes ping-ponging):
+* smp 4: a lock-free sleeper resumed while its CPU still held the big lock; the normal path then nested it (depth 2),
+  idle released once and halted holding it.  Fix: `lf_resumed()` after every block on a lock-free path, and idle releases
+  fully under `lfsleep`.
+* smp 16: `mailbox_take` spun on `ctx_saved` without servicing TLB shoot-downs, while the CPU being waited for was
+  waiting for our acknowledgement.  Fix: `tlb::poll()` in that loop.
+* smp 4/16 (about half of the runs): a dying thread was put on `DEAD` before its CPU switched away, and another CPU
+  (no big lock any more) freed its kernel stack while it was still running on it (double fault in `KStack::drop`).
+  Fix: under `lfsleep` the reaper keeps entries whose `ctx_rsp` is still `CTX_UNSAVED`.
+
+**Result.** `lfstress` PASSED with no leaks: smp 1/4/16 with lfsleep=1 (5 runs each at 4 and 16) and lfsleep=0.
+
+**Throughput** (k ops/s, median of 3, all runs clean; prev = commit dee1ef5):
+
+| smp | phase | prev lf0 | now lf0 | prev lf1 | now lf1 |
+|---|---|---|---|---|---|
+| 16 | condvar | 631 | 637 | 609 | 597 |
+| 16 | futex | 759 | 761 | 3373 | 3136 |
+| 16 | pipe | 474 | 534 | 472 | 882 |
+| 16 | ring | 255 | 253 | 369 | 387 |
+| 16 | barrier | 434 | 433 | 407 | 398 |
+| 4 | condvar | 616 | 632 | 495 | 454 |
+| 4 | futex | 627 | 687 | 1484 | 1381 |
+| 4 | pipe | 443 | 530 | 445 | 419 |
+| 4 | ring | 225 | 234 | 356 | 380 |
+| 4 | barrier | 453 | 477 | 420 | 416 |
+
+Linux guest at smp 16: pipe 866, condvar 929.  `lfsleep=1` pipe at 16 CPUs now matches Linux; at smp 4 it is still below
+`lfsleep=0` pipe (419 vs 530), and condvar/barrier at smp 4 lose to `lfsleep=0`, so it stays off by default.  Remaining
+limits: global `RUNQ` when no CPU is idle, the heap lock for allocation-heavy paths, real hardware untested.

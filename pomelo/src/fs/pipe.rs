@@ -9,6 +9,8 @@ use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 
 const CAPACITY: usize = 64 * 1024;
+/// A drained buffer up to this size is kept (bigger ones go back to the heap).
+const KEEP: usize = 4096;
 
 struct Inner {
     buf: VecDeque<u8>,
@@ -77,8 +79,8 @@ impl Pipe {
             out[..k].copy_from_slice(&a[..k]);
             out[k..n].copy_from_slice(&b[..n - k]);
             p.buf.drain(..n);
-            if p.buf.is_empty() {
-                p.buf = VecDeque::new();
+            if p.buf.is_empty() && p.buf.capacity() > KEEP {
+                p.buf = VecDeque::new(); // a small buffer stays: the next write needs no allocation (one global heap lock)
             }
             n
         };
@@ -102,6 +104,25 @@ impl Pipe {
         true
     }
 
+    /// Nothing buffered and no writer left: a read returns 0.
+    pub fn is_eof(&self) -> bool {
+        let p = self.inner.lock();
+        p.buf.is_empty() && p.writers == 0
+    }
+
+    /// Sleep without the big lock until data, end of file or a signal (`lfsleep=1`).  False = a signal is pending: the
+    /// caller leaves the read to the normal path, which reports it.  Wake-ups can be spurious: the caller looks again.
+    pub fn wait_readable_lf(&self) -> bool {
+        if signal::pending() {
+            return false;
+        }
+        self.wq.sleep_lf_unless(|| {
+            let p = self.inner.lock();
+            !p.buf.is_empty() || p.writers == 0 || signal::pending()
+        });
+        !signal::pending()
+    }
+
     pub fn read(&self, out: &mut [u8], nonblock: bool) -> Result<usize, Errno> {
         if out.is_empty() {
             return Ok(0);
@@ -114,7 +135,7 @@ impl Pipe {
                     for (dst, src) in out.iter_mut().zip(p.buf.drain(..n)) {
                         *dst = src;
                     }
-                    if p.buf.is_empty() {
+                    if p.buf.is_empty() && p.buf.capacity() > KEEP {
                         p.buf = VecDeque::new(); // give the memory back
                     }
                     drop(p);

@@ -145,6 +145,7 @@ pub fn wait_lf(p: &Arc<Process>, uaddr: u64, expected: u32) -> Option<Result<(),
     }
     loop {
         me.block(None);
+        crate::task::lf_resumed();
         if me.futex_woken.load(Ordering::Relaxed) {
             me.lf_sleep.store(false, Ordering::Release);
             return Some(Ok(()));

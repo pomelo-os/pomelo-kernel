@@ -646,7 +646,7 @@ impl File {
         self.flags.store((old & !SETTABLE_FLAGS) | (new & SETTABLE_FLAGS), Ordering::Relaxed);
     }
 
-    fn nonblock(&self) -> bool {
+    pub fn nonblock(&self) -> bool {
         self.flags() & O_NONBLOCK != 0
     }
 
