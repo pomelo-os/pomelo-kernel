@@ -123,6 +123,10 @@ pub fn mount(source: &str, target: &str, fstype: &str, flags: u64, data: &str, c
     if flags & MS_MOVE != 0 {
         return move_mount(source, target, cwd);
     }
+    // The control group tree is an overlay on /sys (fs::sysfs): "mounting" it where it is succeeds.
+    if fstype == "cgroup2" && super::proc_path(cwd, target).is_some_and(|p| p == super::sysfs::CGROUP_ROOT) {
+        return Ok(());
+    }
     let found = ramfs::lookup(cwd, target, true)?;
     if flags & MS_REMOUNT != 0 {
         return remount(&found.path, flags);

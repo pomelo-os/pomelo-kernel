@@ -12,6 +12,7 @@
 //!   comes back, so nothing that owns resources may be alive on its kernel
 //!   stack when it makes that final call – see [`exit_current`].
 
+pub mod cgroup;
 pub mod exec;
 pub mod futex;
 pub mod hr;
@@ -186,6 +187,8 @@ pub struct Process {
     pub seccomp_exec: Spinlock<Vec<Arc<Vec<crate::syscall::seccomp::Insn>>>>,
     /// OOM killer: -1000 (never chosen) .. 1000 (chosen first), like /proc/PID/oom_score_adj.
     pub oom_adj: core::sync::atomic::AtomicI32,
+    /// Control group (None = the root).  A child starts in its parent's group.  Last, so it does not move the hot fields above.
+    pub cgroup: Spinlock<Option<Arc<cgroup::Cg>>>,
 }
 
 /// Number of RLIMIT_* resources and the "unlimited" value.
@@ -715,12 +718,12 @@ fn rq_min_vr() -> Option<u64> {
 static CURRENT: [crate::sync::CacheAligned<Spinlock<Option<Arc<Thread>>>>; MAX_CPUS] =
     [const { crate::sync::CacheAligned(Spinlock::new(None)) }; MAX_CPUS];
 /// Saved stack pointer of each CPU's idle context while it runs a thread.
-static IDLE_RSP: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+static IDLE_RSP: [crate::sync::CacheAligned<AtomicU64>; MAX_CPUS] = [const { crate::sync::CacheAligned(AtomicU64::new(0)) }; MAX_CPUS];
 /// CPU is halted in its idle loop with the big kernel lock released / an IPI is on its way to wake it.
-static IDLE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
-static KICKED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+static IDLE: [crate::sync::CacheAligned<AtomicBool>; MAX_CPUS] = [const { crate::sync::CacheAligned(AtomicBool::new(false)) }; MAX_CPUS];
+static KICKED: [crate::sync::CacheAligned<AtomicBool>; MAX_CPUS] = [const { crate::sync::CacheAligned(AtomicBool::new(false)) }; MAX_CPUS];
 /// The idle CPU is spinning (see `idle_poll`) and looks at `KICKED` itself: waking it needs no IPI.
-static POLLING: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+static POLLING: [crate::sync::CacheAligned<AtomicBool>; MAX_CPUS] = [const { crate::sync::CacheAligned(AtomicBool::new(false)) }; MAX_CPUS];
 /// Per CPU: how long (TSC cycles) the idle loop spins before it halts; adapts to the observed idle times.  0 = never.
 static POLL_CYC: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 /// Upper limit of the spin window in microseconds (`idle.poll=US` on the kernel command line; 0 turns it off).
@@ -898,8 +901,8 @@ fn runq_insert(t: &Arc<Thread>) {
 /// shared `RUNQ`, whose lock every wake-up and every idle CPU would otherwise fight for.  Only the owning CPU takes
 /// from its slot; a thread in a slot has `queued` set, like one in `RUNQ`.  `MB_FULL` is the lock-free "is there
 /// something" test (changed only with the slot lock held).
-static MAILBOX: [Spinlock<Option<Arc<Thread>>>; MAX_CPUS] = [const { Spinlock::new(None) }; MAX_CPUS];
-static MB_FULL: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+static MAILBOX: [crate::sync::CacheAligned<Spinlock<Option<Arc<Thread>>>>; MAX_CPUS] = [const { crate::sync::CacheAligned(Spinlock::new(None)) }; MAX_CPUS];
+static MB_FULL: [crate::sync::CacheAligned<AtomicBool>; MAX_CPUS] = [const { crate::sync::CacheAligned(AtomicBool::new(false)) }; MAX_CPUS];
 
 /// Hand the woken thread `t` (state already Runnable, not queued) to an idle CPU allowed by its affinity, trying the CPU
 /// it ran on last first.  False = no slot taken: the caller queues it in `RUNQ` and kicks as usual.
@@ -1042,7 +1045,7 @@ fn pop_runnable(cpu: usize) -> Option<Arc<Thread>> {
 /// other CPU may switch to it.  Under the big lock nobody could pop it before the save; without the lock they can.
 const CTX_UNSAVED: u64 = 1;
 /// The thread `schedule` on each CPU is switching away from (it may pick it again at once: no switch, nothing to save).
-static SELF_OUT: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
+static SELF_OUT: [crate::sync::CacheAligned<AtomicUsize>; MAX_CPUS] = [const { crate::sync::CacheAligned(AtomicUsize::new(0)) }; MAX_CPUS];
 #[inline]
 fn ctx_saved(t: &Arc<Thread>, cpu: usize) -> bool {
     t.ctx_rsp.load(Ordering::Acquire) != CTX_UNSAVED || Arc::as_ptr(t) as usize == SELF_OUT[cpu].load(Ordering::Relaxed)
@@ -1071,7 +1074,7 @@ fn need_bkl() {
 }
 
 /// A reschedule IPI is on its way to this busy CPU (set by the waker, cleared when the CPU enters `schedule`).
-static RESCHED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+static RESCHED: [crate::sync::CacheAligned<AtomicBool>; MAX_CPUS] = [const { crate::sync::CacheAligned(AtomicBool::new(false)) }; MAX_CPUS];
 /// Next CPU to try when every CPU is busy (round robin, so that wake-ups spread out).
 static NEXT_VICTIM: AtomicU32 = AtomicU32::new(0);
 
@@ -1469,6 +1472,15 @@ fn account_slice(t: &Thread, cpu: usize) {
     let ran = now.wrapping_sub(since);
     t.proc.oncpu_cycles.fetch_add(ran, Ordering::Relaxed);
     let ran = ran.min(sched::max_slice());
+    if cgroup::accounting() && cgroup::charge(&t.proc.cgroup.lock(), ran) {
+        // A group is out of quota: stop its threads on the other CPUs now, not at their next tick.
+        for c in (0..smp::online()).filter(|&c| c != cpu) {
+            let hit = CURRENT[c].try_lock().is_some_and(|g| g.as_ref().is_some_and(|th| !cgroup::may_run(&th.proc)));
+            if hit {
+                smp::send_resched(c);
+            }
+        }
+    }
     t.cycles.fetch_add(ran, Ordering::Relaxed);
     let s = &sched::CPUS[cpu];
     s.busy.fetch_add(ran, Ordering::Relaxed);
@@ -1626,7 +1638,7 @@ pub fn tick_quiet(tf: &mut TrapFrame) -> bool {
         return false;
     }
     let Some(t) = cur().try_lock().and_then(|g| g.as_ref().cloned()) else { return false };
-    if !t.affinity.test(cpu) || MB_FULL[cpu].load(Ordering::Acquire) || !rq_empty() || !DEAD.try_lock().is_some_and(|d| d.is_empty()) {
+    if !t.affinity.test(cpu) || !cgroup::may_run(&t.proc) || MB_FULL[cpu].load(Ordering::Acquire) || !rq_empty() || !DEAD.try_lock().is_some_and(|d| d.is_empty()) {
         return false;
     }
     if !t.state.try_lock().is_some_and(|s| *s == ThreadState::Runnable) || !signal::fast_return_ok(&t, tf) {
@@ -1694,6 +1706,13 @@ pub fn on_tick() {
         wake(t);
     }
     psi::sample(now_ns, !rq_empty());
+    if cgroup::tick() {
+        for c in 0..smp::online() {
+            if IDLE[c].load(Ordering::Acquire) {
+                smp::send_resched(c); // threads of a group whose period just started may run again
+            }
+        }
+    }
     if now % (5 * pic::HZ) == 0 {
         sched::update_load(run_counts().0 as u64);
     }
@@ -1929,6 +1948,7 @@ fn new_process(pid: u32, parent: Option<&Process>, mm: AddressSpace, files: FdTa
         root: Spinlock::new(parent.map_or_else(|| String::from("/"), |p| p.root.lock().clone())),
         seccomp_exec: Spinlock::new(parent.map_or_else(Vec::new, |p| p.seccomp_exec.lock().clone())),
         oom_adj: core::sync::atomic::AtomicI32::new(parent.map_or(0, |p| p.oom_adj.load(Ordering::Relaxed))),
+        cgroup: Spinlock::new(parent.and_then(|p| p.cgroup.lock().clone())),
     })
 }
 
@@ -2351,6 +2371,7 @@ pub fn run_init(path: &str) -> Result<ExitStatus, Errno> {
     let status = INIT_STATUS.lock().take().expect("scheduler returned without init exiting");
     // Tear down whatever is left so the leak check sees a quiescent system.
     rq_clear();
+    cgroup::reset();
     futex::reset();
     crate::fs::socket::reset();
     crate::fs::POLL_WQ.reset();
@@ -2424,7 +2445,7 @@ static PM_ONLY: AtomicU32 = AtomicU32::new(0);
 
 fn pm_may_run(t: &Arc<Thread>) -> bool {
     let only = PM_ONLY.load(Ordering::Relaxed);
-    only == 0 || only == t.tid
+    (only == 0 || only == t.tid) && cgroup::may_run(&t.proc)
 }
 
 /// Stop scheduling every thread except the caller and pin the caller to CPU 0.  Returns the caller's old
@@ -2478,4 +2499,27 @@ pub fn pm_cpu_restarting(cpu: usize) {
     RESCHED[cpu].store(false, Ordering::Relaxed);
     sched::cpu_idle(cpu);
     *CURRENT[cpu].lock() = None;
+}
+
+// ---- control groups: the process side (task/cgroup.rs) ----
+
+/// Move process `pid` (all its threads) into the group `cg`.
+pub fn cgroup_attach(pid: u32, cg: Arc<cgroup::Cg>) -> Result<(), Errno> {
+    let p = TABLE.lock().get(&pid).cloned().ok_or(ESRCH)?;
+    *p.cgroup.lock() = if cg.is_root() { None } else { Some(cg) };
+    Ok(())
+}
+
+/// The pids of the live processes in the group `cg`.
+pub fn cgroup_pids(cg: &Arc<cgroup::Cg>) -> Vec<u32> {
+    TABLE
+        .lock()
+        .values()
+        .filter(|p| !matches!(*p.state.lock(), ProcState::Zombie(_)))
+        .filter(|p| match &*p.cgroup.lock() {
+            Some(c) => Arc::ptr_eq(c, cg),
+            None => cg.is_root(),
+        })
+        .map(|p| p.pid)
+        .collect()
 }

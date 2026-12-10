@@ -1979,6 +1979,9 @@ fn sys_mkdir(p: &Process, dirfd: u64, path: u64, mode: u64) -> SysResult {
         ramfs::lookup(&base, &path, true)?;
         return Err(EEXIST);
     }
+    if let Some(r) = fs::cgroup_dir_op(&base, &path, false) {
+        return r.map(|_| 0);
+    }
     fs::check_writable(&base, &path)?;
     let (dir, name) = ramfs::lookup_parent(&base, &path)?;
     let mode = mode as u32 & 0o7777 & !p.umask.load(Ordering::Relaxed);
@@ -1988,6 +1991,11 @@ fn sys_mkdir(p: &Process, dirfd: u64, path: u64, mode: u64) -> SysResult {
 fn sys_unlink(p: &Process, dirfd: u64, path: u64, flags: u64) -> SysResult {
     let path = uread_path(p, path)?;
     let base = at_base(p, dirfd)?;
+    if flags & AT_REMOVEDIR != 0
+        && let Some(r) = fs::cgroup_dir_op(&base, &path, true)
+    {
+        return r.map(|_| 0);
+    }
     fs::check_writable(&base, &path)?;
     let (dir, name) = ramfs::lookup_parent(&base, &path)?;
     ramfs::remove(&dir.inode, &name, flags & AT_REMOVEDIR != 0).map(|_| 0)

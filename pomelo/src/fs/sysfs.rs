@@ -36,6 +36,7 @@ enum E {
 
 struct Tree {
     generation_no: u64,
+    cg_gen: u64,
     devs: Arc<Vec<DeviceInfo>>,
     map: BTreeMap<String, E>,
 }
@@ -180,7 +181,56 @@ fn build(generation_no: u64, devs: Arc<Vec<DeviceInfo>>) -> Tree {
     if crate::arch::uefi::describe().starts_with("boot: UEFI") {
         sfile(&mut t, "/sys/firmware/efi/fw_platform_size", "64");
     }
-    Tree { generation_no, devs, map: t }
+    cgroup_files(&mut t);
+    Tree { generation_no, cg_gen: crate::task::cgroup::generation(), devs, map: t }
+}
+
+/// Where the control group tree (task/cgroup.rs) appears.
+pub const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+
+/// The files of every control group under /sys/fs/cgroup.  `cgroup.procs` moves a process, `cpu.max` sets the limit.
+fn cgroup_files(t: &mut BTreeMap<String, E>) {
+    use crate::task::cgroup::{self, Cg};
+    t.insert(CGROUP_ROOT.to_string(), E::Dir);
+    let mut stack = alloc::vec![cgroup::root()];
+    while let Some(cg) = stack.pop() {
+        stack.extend(cg.children());
+        let base = if cg.rel.is_empty() { CGROUP_ROOT.to_string() } else { format!("{CGROUP_ROOT}/{}", cg.rel) };
+        t.insert(base.clone(), E::Dir);
+        sfile(t, &format!("{base}/cgroup.controllers"), "cpu");
+        let c = cg.clone();
+        let get: Arc<dyn Fn() -> Vec<u8> + Send + Sync> = Arc::new(move || {
+            let mut s = String::new();
+            for pid in crate::task::cgroup_pids(&c) {
+                s += &format!("{pid}\n");
+            }
+            s.into_bytes()
+        });
+        let target = cg.clone();
+        let set: Arc<dyn Fn(&[u8]) -> Result<(), Errno> + Send + Sync> = Arc::new(move |b| {
+            let pid: u32 = core::str::from_utf8(b).map_err(|_| EINVAL)?.trim().parse().map_err(|_| EINVAL)?;
+            crate::task::cgroup_attach(pid, target.clone())
+        });
+        add(t, &format!("{base}/cgroup.procs"), E::File(Attr::W(get, set)));
+        // The controller is always on; writing the file is accepted for the tools that do (+cpu / -cpu).
+        let set: Arc<dyn Fn(&[u8]) -> Result<(), Errno> + Send + Sync> = Arc::new(|b| {
+            let ok = core::str::from_utf8(b).is_ok_and(|s| s.split_whitespace().all(|w| w == "+cpu" || w == "-cpu"));
+            if ok { Ok(()) } else { Err(EINVAL) }
+        });
+        add(t, &format!("{base}/cgroup.subtree_control"), E::File(Attr::W(Arc::new(|| b"cpu\n".to_vec()), set)));
+        if !cg.is_root() {
+            let (g, s2) = (cg.clone(), cg.clone());
+            let set: Arc<dyn Fn(&[u8]) -> Result<(), Errno> + Send + Sync> = Arc::new(move |b| s2.set_max(core::str::from_utf8(b).map_err(|_| EINVAL)?));
+            add(t, &format!("{base}/cpu.max"), E::File(Attr::W(Arc::new(move || g.max_text().into_bytes()), set)));
+            let g = cg.clone();
+            add(t, &format!("{base}/cpu.stat"), E::File(Attr::D(Arc::new(move || Cg::stat_text(&g).into_bytes()))));
+        }
+    }
+}
+
+/// A path inside the control group tree, as the group's path below the root ("" = the root).
+pub fn cgroup_rel(abs: &str) -> Option<&str> {
+    abs.strip_prefix(CGROUP_ROOT).filter(|r| r.is_empty() || r.starts_with('/')).map(|r| r.trim_matches('/'))
 }
 
 /// /sys/devices/system/cpu/cpuN/{topology,cache,nodeM} and /sys/devices/system/node (see arch::cpuinfo, arch::numa).
@@ -273,7 +323,8 @@ fn tree() -> Arc<Tree> {
     let devs = devreg::snapshot();
     let generation_no = devreg::generation();
     let mut c = CACHE.lock();
-    if let Some(t) = c.as_ref().filter(|t| t.generation_no == generation_no) {
+    let cg_gen = crate::task::cgroup::generation();
+    if let Some(t) = c.as_ref().filter(|t| t.generation_no == generation_no && t.cg_gen == cg_gen) {
         return t.clone();
     }
     drop(c);

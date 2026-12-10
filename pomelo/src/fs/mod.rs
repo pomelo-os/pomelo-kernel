@@ -277,6 +277,19 @@ pub fn readlink_path(base: &str, path: &str) -> Result<String, Errno> {
     }
 }
 
+/// `mkdir` / `rmdir` inside /sys/fs/cgroup create and remove control groups (root only).  None = not a cgroup path.
+pub fn cgroup_dir_op(base: &str, path: &str, remove: bool) -> Option<Result<(), Errno>> {
+    let abs = proc_path(base, path)?;
+    let rel = alloc::string::String::from(sysfs::cgroup_rel(&abs)?);
+    Some(if crate::task::current().cred.lock().euid != 0 {
+        Err(EACCES)
+    } else if remove {
+        crate::task::cgroup::rmdir(&rel, |cg| !crate::task::cgroup_pids(cg).is_empty())
+    } else {
+        crate::task::cgroup::mkdir(&rel)
+    })
+}
+
 /// Fail with `EROFS` if `path` is inside the read-only /proc tree.
 pub fn check_writable(base: &str, path: &str) -> Result<(), Errno> {
     if proc_path(base, path).is_some() { Err(EROFS) } else { Ok(()) }
