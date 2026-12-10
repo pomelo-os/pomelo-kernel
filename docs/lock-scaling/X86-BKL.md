@@ -323,3 +323,16 @@ smp 1, 4 and 16 with lfsleep=1 (4 runs each) and smp 4, 16 with lfsleep=0.
 **Real hardware** (not done: only QEMU/KVM available here).  To check on a machine: boot with `lfsleep=1 init=/lfstress`
 (must print `lfstress PASSED`, then `no leaks`), repeat several times, then compare `init=/wk` with `lfsleep=0` and `=1`
 (`wkmask=N` limits the CPUs used).  Only if it passes many times and wins at the real CPU count should the default change.
+
+**Where `lfsleep=1` wins** (after §11.9; k ops/s, median of 5, `lf1/lf0` ratio, > 1 = `lfsleep=1` faster):
+
+| smp | condvar | futex | pipe | ring | barrier |
+|---|---|---|---|---|---|
+| 2 | 0.69 | 0.29 | 1.23 | 1.31 | 0.61 |
+| 4 | 0.92 | 2.00 | 0.80 | 1.50 | 0.89 |
+| 8 | 1.49 | 3.98 | 1.44 | 1.40 | 0.84 |
+| 16 | 2.29 | 8.45 | 1.81 | 1.59 | 0.94 |
+
+(smp 16: median of 3.)  Break-even is around 4 to 8 CPUs; below that it loses on condvar, futex and barrier, and barrier
+loses at every size.  A default of "on from 8 CPUs up" would fit these numbers, but only after the real-hardware check.
+Not yet explained: why futex at 2 CPUs is 3.4x slower with `lfsleep=1`.
