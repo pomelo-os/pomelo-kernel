@@ -61,6 +61,7 @@ pub fn lookup(path: &str) -> Result<Node, Errno> {
         entries.push(("pomelo_bklprof".to_string(), DT_REG));
         entries.push(("self".to_string(), DT_LNK));
         entries.push(("sys".to_string(), DT_DIR));
+        entries.push(("pressure".to_string(), DT_DIR));
         entries.push(("net".to_string(), DT_DIR));
         entries.extend(task::pids().into_iter().map(|pid| (pid.to_string(), DT_DIR)));
         return Ok(Node::Dir(entries));
@@ -78,6 +79,13 @@ pub fn lookup(path: &str) -> Result<Node, Errno> {
     }
     if first == "net" {
         return netdir(&remainder);
+    }
+    if first == "pressure" {
+        return match remainder.as_slice() {
+            [] => Ok(Node::Dir(alloc::vec![("cpu".to_string(), DT_REG)])),
+            ["cpu"] => Ok(file(task::psi::cpu_text())),
+            _ => Err(ENOENT),
+        };
     }
     if !remainder.is_empty() {
         return Err(ENOTDIR);

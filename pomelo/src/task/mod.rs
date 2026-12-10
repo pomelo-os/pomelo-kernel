@@ -16,6 +16,7 @@ pub mod exec;
 pub mod futex;
 pub mod hr;
 pub mod oom;
+pub mod psi;
 pub mod pe;
 pub mod sched;
 pub mod signal;
@@ -1692,6 +1693,7 @@ pub fn on_tick() {
     for t in &due {
         wake(t);
     }
+    psi::sample(now_ns, !rq_empty());
     if now % (5 * pic::HZ) == 0 {
         sched::update_load(run_counts().0 as u64);
     }
