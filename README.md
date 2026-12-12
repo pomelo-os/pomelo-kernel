@@ -16,6 +16,7 @@ x86_64 and aarch64, and a small no-MMU kernel for RISC-V microcontrollers (ESP32
 | x86_64 kernel (Linux ABI, SMP, ext4/FAT/NTFS, PomeloFS, IOMMU, TPM 2.0 ...) | `pomelo/src` | Builds. This tree is a snapshot **without** the x86 test suite and userland (see `BUILD.md`, "Not included"); the 2026-12-08 x86 changes were only compile-checked |
 | aarch64 kernel (user mode, networking, drivers, hardening) | `pomelo/arm64` | QEMU: 80 user-level cases (3683 checks), 19 boot cases, 9 Cortex-A53 cases |
 | ARMv6 32-bit boot test (Raspberry Pi 1 class, BCM2835), phase 0: serial, mailbox, timer, exceptions, MMU and caches; no processes | `pomelo/arm32`, `docs/ARM32.md` | QEMU `raspi1ap`: 10 checks x 6 runs; **never on a board** |
+| arm64 on a Raspberry Pi 3 (B, B+, Zero 2 W): kernel + HDMI text console of the boot log, SD package `make-pi3-package.sh`, `docs/ARM64-PI3-SD.md` | `pomelo/arm64` | QEMU `raspi3b`: virt 19/19, packaged kernel boots to `/init`; **never on a board** |
 | RV32 no-MMU kernel (PMP isolation) incl. ESP32-P4 bring-up, SMP, FPU, PSRAM policy | `pomelo/rv32` | QEMU `virt`: 486 cases in 7 modes. P4 register addresses are **unverified** |
 | RV32 storage stack (block layer, NOR/OTA, SD/MMC, PFS file system) | `pomelo/rv32/stor`, `nor-flash` | Against mocks and simulators only |
 | `jpeg-dec`, `h264-dec` (no_std, integer-only decoders) | top level | Host tests and fuzzing. `h264-dec` is Baseline/CAVLC only and **not conformance tested** |

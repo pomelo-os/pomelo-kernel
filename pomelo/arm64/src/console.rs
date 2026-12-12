@@ -107,6 +107,7 @@ impl Write for Writer {
                 putc(self.0, b'\r');
             }
             putc(self.0, b);
+            crate::drivers::vcfb::put(b);
         }
         Ok(())
     }
@@ -160,6 +161,15 @@ pub fn kmsg(max: usize) -> alloc::vec::Vec<u8> {
     (start..r.head).map(|i| r.data[i % KMSG_SIZE]).collect()
 }
 
+/// Hand every byte of the kernel log so far to `f` (oldest first, no allocation): the HDMI console shows what was printed before it existed.
+pub fn replay(mut f: impl FnMut(u8)) {
+    let r = KMSG.lock();
+    let n = r.head.min(KMSG_SIZE);
+    for i in (r.head - n)..r.head {
+        f(r.data[i % KMSG_SIZE]);
+    }
+}
+
 /// # Safety
 /// For the panic path only: the lock holder (if any) will not continue.
 pub unsafe fn force_unlock() {
@@ -193,6 +203,7 @@ pub fn write_bytes(b: &[u8]) {
             putc(base, b'\r');
         }
         putc(base, c);
+        crate::drivers::vcfb::put(c);
     }
 }
 

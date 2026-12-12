@@ -174,6 +174,7 @@ extern "C" fn kmain(dtb: u64, kernel_phys: u64, entry_el: u64, kaslr_report: u64
     cpu::record_midr(0);
     println!("{}", console::rx_mode());
     pi::init(&platform);
+    drivers::vcfb::init(&platform);
     timer::set_fallback_frequency(platform.timer_freq);
     println!();
     println!("Pomelo aarch64 kernel, phase 1 (minimal boot; no user mode yet)");

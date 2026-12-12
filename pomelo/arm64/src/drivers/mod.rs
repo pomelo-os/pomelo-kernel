@@ -16,6 +16,7 @@ pub mod sdhci;
 pub mod sdio;
 pub mod sdhost;
 pub mod snd;
+pub mod vcfb;
 pub mod virtio;
 pub mod virtio_net;
 pub mod wlan;

@@ -3,7 +3,7 @@
 #   ./build-arm64.sh            build only: out/arm64/Image, prints sha256 + size of the ELF and of the Image
 #   ./build-arm64.sh --package  also out/arm64/{Image.sha256,size.txt,kernel8.img (= Image, the Raspberry Pi file name),pomelo-arm64.elf}
 # Env: CARGO_TARGET_DIR (default pomelo/arm64/target)  JOBS (cargo -j)
-# The kernel has NO crates.io dependencies and embeds NO prebuilt blob (no include_bytes!): the initramfs, device tree and
+# The kernel has NO crates.io dependencies and embeds no prebuilt blob (the only include_bytes! is the 4 KiB 8x16 console font, src/font8x16.bin): the initramfs, device tree and
 # Pi firmware are given at boot time.  pomelo/arm64/build.rs (host program, needs a host `cc`) derives the heap module from pomelo/src/mm/heap.rs.  It does include two x86 kernel files by path: pomelo/src/errno.rs, pomelo/src/mm/heap.rs.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
