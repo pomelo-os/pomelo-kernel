@@ -19,9 +19,12 @@ P=$W/pomelo-arm32-pi1-sd; mkdir -p $P/sdcard-files
 cat > $P/sdcard-files/config.txt <<'CFG'
 # Pomelo OS arm32 phase 0 (docs/ARM32.md): a boot test for the Raspberry Pi 1 class.  The firmware loads kernel.img at 0x8000.
 kernel=kernel.img
+# The firmware shows its rainbow square first (proof that the SD card and the firmware work), then Pomelo prints on HDMI and on the UART.
+# HDMI is switched on even when no monitor is detected; no overscan border, so no text is cut off.
+hdmi_force_hotplug=1
+disable_overscan=1
 # Bootloader messages on the UART (GPIO14/15, 115200 8N1): shows whether the firmware found kernel.img
 uart_2ndstage=1
-disable_splash=1
 CFG
 cp "$K" $P/sdcard-files/kernel.img
 for f in bootcode.bin start.elf fixup.dat LICENCE.broadcom; do cp "$FW/$f" $P/sdcard-files/; done

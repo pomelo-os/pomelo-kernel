@@ -2,9 +2,10 @@
 // Copyright (C) 2026 pake <pake@fedora.tw> - https://pomelo-os.org
 //! Pomelo OS, 32-bit ARM port, phase 0 (docs/ARM32.md): boots a Raspberry Pi 1 / Zero class board (BCM2835, ARM1176JZF-S, ARMv6).
 //!
-//! What it does: start-up code, serial console (PL011 on GPIO 14/15), mailbox property calls (board revision, ARM memory, UART clock),
-//! the 1 MHz system timer, exception vectors (undefined instruction and data abort are survivable), the MMU with 1 MiB sections and
-//! caches (identity map of RAM, device mapping of the peripherals, one aliased section as a test), and a reset through the watchdog.
+//! What it does: start-up code, serial console (PL011 on GPIO 14/15) and an HDMI text console (the firmware's frame buffer, 640x480),
+//! mailbox property calls (board revision, ARM memory, UART clock, frame buffer), the 1 MHz system timer, exception vectors (undefined
+//! instruction and data abort are survivable), the MMU with 1 MiB sections and caches (identity map of RAM, device mapping of the
+//! peripherals and the frame buffer, one aliased section as a test).  At the end it halts with the output left on the screen.
 //! What it does not do: processes, a heap, interrupts, a file system, user mode, SMP (the chip has one core).
 //!
 //! Exercised under QEMU `raspi1ap` only; never on silicon.  Register addresses and sequences come from the BCM2835 peripherals manual
@@ -25,7 +26,6 @@ const GPIO: u32 = PERI + 0x20_0000;
 const UART: u32 = PERI + 0x20_1000;
 const SYST: u32 = PERI + 0x00_3000;
 const MBOX: u32 = PERI + 0x00_b880;
-const PM: u32 = PERI + 0x10_0000;
 
 #[inline(always)]
 fn rd(a: u32) -> u32 {
@@ -116,6 +116,109 @@ unsafe extern "C" {
     static __abt_stack_top: u8;
 }
 
+
+static FONT: &[u8; 4096] = include_bytes!("font8x16.bin"); // 256 glyphs x 16 rows, Latin-1 (same file as the x86 kernel's text console)
+
+#[repr(C, align(16))]
+struct FbMsg([u32; 32]);
+static mut FBMSG: FbMsg = FbMsg([0; 32]);
+
+/// Frame buffer text console: the firmware's frame buffer, 32 bits per pixel, 8x16 glyphs.
+struct Fb {
+    on: bool,
+    base: u32,
+    size: u32,
+    pitch: u32,
+    cols: u32,
+    rows: u32,
+    col: u32,
+    row: u32,
+}
+static mut FB: Fb = Fb { on: false, base: 0, size: 0, pitch: 0, cols: 0, rows: 0, col: 0, row: 0 };
+
+fn fb() -> &'static mut Fb {
+    unsafe { &mut *addr_of_mut!(FB) }
+}
+
+/// Ask the firmware for a `w` x `h`, 32-bit frame buffer (one property message with six tags).  Needs no MMU: the caller maps it.
+fn fb_init(w: u32, h: u32) -> bool {
+    let m = unsafe { &mut (*addr_of_mut!(FBMSG)).0 };
+    let msg: [u32; 26] = [
+        26 * 4, 0,
+        0x0004_8003, 8, 0, w, h, // physical size
+        0x0004_8004, 8, 0, w, h, // virtual size
+        0x0004_8005, 4, 0, 32, // depth
+        0x0004_0001, 8, 0, 16, 0, // allocate: alignment in, address and size out
+        0x0004_0008, 4, 0, 0, // pitch
+        0,
+    ];
+    *m = [0; 32];
+    m[..26].copy_from_slice(&msg);
+    if !mbox_call(m.as_mut_ptr()) || unsafe { read_volatile(&m[1]) } != 0x8000_0000 {
+        return false;
+    }
+    let (addr, size, pitch) = unsafe { (read_volatile(&m[19]), read_volatile(&m[20]), read_volatile(&m[24])) };
+    let phys = addr & 0x3fff_ffff; // bus address -> ARM physical
+    if addr == 0 || size == 0 || pitch == 0 || unsafe { read_volatile(&m[18]) } & 0x8000_0000 == 0 {
+        return false;
+    }
+    let f = fb();
+    *f = Fb { on: true, base: phys, size, pitch, cols: w / 8, rows: h / 16, col: 0, row: 0 };
+    fb_clear();
+    true
+}
+
+fn fb_clear() {
+    let f = fb();
+    for y in 0..f.rows * 16 {
+        for x in 0..f.cols * 8 {
+            unsafe { write_volatile((f.base + y * f.pitch + x * 4) as *mut u32, 0x0000_0000) }
+        }
+    }
+    f.col = 0;
+    f.row = 0;
+}
+
+fn fb_glyph(col: u32, row: u32, ch: u8) {
+    let f = fb();
+    for gy in 0..16u32 {
+        let bits = FONT[ch as usize * 16 + gy as usize];
+        for gx in 0..8u32 {
+            let on = bits & (0x80 >> gx) != 0;
+            let px = if on { 0x00ff_ffff } else { 0x0000_0000 };
+            unsafe { write_volatile((f.base + (row * 16 + gy) * f.pitch + (col * 8 + gx) * 4) as *mut u32, px) }
+        }
+    }
+}
+
+fn fb_putc(ch: u8) {
+    let f = fb();
+    if !f.on {
+        return;
+    }
+    match ch {
+        b'\r' => f.col = 0,
+        b'\n' => {
+            f.col = 0;
+            f.row += 1;
+        }
+        _ => {
+            if f.col >= f.cols {
+                f.col = 0;
+                f.row += 1;
+            }
+            if f.row >= f.rows {
+                fb_clear();
+            }
+            fb_glyph(f.col, f.row, ch);
+            f.col += 1;
+        }
+    }
+    if f.row >= f.rows {
+        fb_clear();
+    }
+}
+
 struct Out;
 impl Write for Out {
     fn write_str(&mut self, s: &str) -> fmt::Result {
@@ -124,6 +227,7 @@ impl Write for Out {
                 uart_putc(b'\r');
             }
             uart_putc(b);
+            fb_putc(b);
         }
         Ok(())
     }
@@ -168,6 +272,31 @@ fn uart_init(ibrd: u32, fbrd: u32) {
 struct Msg([u32; 16]);
 static mut MSG: Msg = Msg([0; 16]);
 
+/// Send the property buffer at `buf` (16-byte aligned, ARM physical) on channel 8 and wait for the answer to the same buffer.
+fn mbox_call(buf: *mut u32) -> bool {
+    let word = (buf as u32 & !0xf) | 8; // channel 8: property tags, ARM to VideoCore
+    let mut spin = 0u32;
+    while rd(MBOX + 0x18) & 0x8000_0000 != 0 {
+        spin += 1;
+        if spin > 2_000_000 {
+            return false;
+        }
+    }
+    wr(MBOX + 0x20, word);
+    loop {
+        spin = 0;
+        while rd(MBOX + 0x18) & 0x4000_0000 != 0 {
+            spin += 1;
+            if spin > 20_000_000 {
+                return false;
+            }
+        }
+        if rd(MBOX) == word {
+            return true;
+        }
+    }
+}
+
 /// One mailbox property call with a single tag.  `req` are the request words, `resp` how many words the answer has.
 /// Returns the first two value words of the answer, or None when the firmware did not answer.
 fn prop(tag: u32, req: &[u32], resp: usize) -> Option<[u32; 2]> {
@@ -180,27 +309,8 @@ fn prop(tag: u32, req: &[u32], resp: usize) -> Option<[u32; 2]> {
     for (i, v) in req.iter().enumerate() {
         m.0[5 + i] = *v;
     }
-    let a = m as *mut Msg as u32;
-    let word = (a & !0xf) | 8; // channel 8: property tags, ARM to VideoCore
-    let mut spin = 0u32;
-    while rd(MBOX + 0x18) & 0x8000_0000 != 0 {
-        spin += 1;
-        if spin > 2_000_000 {
-            return None;
-        }
-    }
-    wr(MBOX + 0x20, word);
-    loop {
-        spin = 0;
-        while rd(MBOX + 0x18) & 0x4000_0000 != 0 {
-            spin += 1;
-            if spin > 20_000_000 {
-                return None;
-            }
-        }
-        if rd(MBOX) == word {
-            break;
-        }
+    if !mbox_call(m as *mut Msg as *mut u32) {
+        return None;
     }
     let m = unsafe { &*addr_of_mut!(MSG) };
     let ok = unsafe { read_volatile(&m.0[1]) } == 0x8000_0000 && unsafe { read_volatile(&m.0[4]) } & 0x8000_0000 != 0;
@@ -211,19 +321,17 @@ fn micros() -> u32 {
     rd(SYST + 0x04) // CLO: low 32 bits of the 1 MHz counter
 }
 
-fn reset() -> ! {
-    let rstc = rd(PM + 0x1c);
-    wr(PM + 0x24, 0x5a00_0000 | 10); // WDOG: ~150 us
-    wr(PM + 0x1c, 0x5a00_0000 | (rstc & 0xffff_ffcf) | 0x20); // RSTC: full reset
+/// Stop for good, with the last output left on the screen and the serial port.
+fn halt() -> ! {
     loop {
-        unsafe { asm!("mcr p15, 0, {0}, c7, c0, 4", in(reg) 0u32) }
+        unsafe { asm!("mcr p15, 0, {0}, c7, c0, 4", in(reg) 0u32) } // wait for interrupt (interrupts are masked: sleeps forever)
     }
 }
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     println!("PANIC: {}", info);
-    reset()
+    halt()
 }
 
 static UNDEF_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -253,7 +361,7 @@ extern "C" fn on_dabt(_lr: u32) {
 #[unsafe(no_mangle)]
 extern "C" fn on_fatal(lr: u32, kind: u32) -> ! {
     println!("FATAL exception ({}) at lr={:#x}", if kind == 1 { "prefetch abort" } else { "unexpected" }, lr);
-    reset()
+    halt()
 }
 
 /// Copy the vector table to address 0 and give the undefined and abort modes their stacks.
@@ -285,15 +393,20 @@ static mut TABLE: L1 = L1([0; 4096]);
 const ALIAS_VA: u32 = 0xc000_0000;
 const ALIAS_PA: u32 = 0x0020_0000;
 
-/// Identity-map `ram_mb` MiB of RAM (write-back cached), the 16 MiB of peripherals (shared device), and one section aliased at
+/// Identity-map `ram_mb` MiB of RAM (write-back cached), the 16 MiB of peripherals and the frame buffer (shared device), and one section aliased at
 /// `ALIAS_VA`; then turn on the MMU, the caches and branch prediction.  ARMv6 page-table format (SCTLR.XP): AP = 0b011 is full access.
-fn mmu_enable(ram_mb: u32) {
+fn mmu_enable(ram_mb: u32, fb: Option<(u32, u32)>) {
     let t = unsafe { &mut (*addr_of_mut!(TABLE)).0 };
     for mb in 0..ram_mb.min(512) {
         t[mb as usize] = (mb << 20) | 0xc0e; // section, C | B, AP full
     }
     for mb in (PERI >> 20)..((PERI >> 20) + 16) {
         t[mb as usize] = (mb << 20) | 0xc06; // section, B (shared device), AP full
+    }
+    if let Some((base, size)) = fb {
+        for mb in (base >> 20)..=((base + size - 1) >> 20) {
+            t[mb as usize] = (mb << 20) | 0xc06; // the frame buffer sits in the GPU's memory: shared device, not cached
+        }
     }
     t[(ALIAS_VA >> 20) as usize] = (ALIAS_PA & 0xfff0_0000) | 0xc0e;
     let ttb = t.as_ptr() as u32;
@@ -351,8 +464,15 @@ extern "C" fn kmain(r0: u32, r1: u32, r2: u32) -> ! {
     } else {
         uart_init(26, 3); // 48 MHz
     }
+    let fb_ok = fb_init(640, 480);
     println!();
     println!("Pomelo OS arm32 phase 0 (ARMv6, Raspberry Pi 1 class)");
+    if fb_ok {
+        let f = fb();
+        println!("screen: frame buffer {}x{} at {:#x}, pitch {}, {} bytes (this text is on HDMI and on the serial port)", f.cols * 8, f.rows * 16, f.base, f.pitch, f.size);
+    } else {
+        println!("screen: the firmware gave no frame buffer (serial port only)");
+    }
     println!("boot: r0={:#x} r1={:#x} (machine type) r2={:#x} (tags or device tree), uart clock request {}", r0, r1, r2, if clock_set { "answered" } else { "unanswered" });
     let mut c = Checks { run: 0, bad: 0 };
 
@@ -412,7 +532,7 @@ extern "C" fn kmain(r0: u32, r1: u32, r2: u32) -> ! {
     c.check("undefined instruction: handler ran and execution continued", UNDEF_COUNT.load(Ordering::Relaxed) == 1);
 
     let ram_mb = (ram >> 20).min(512);
-    mmu_enable(ram_mb);
+    mmu_enable(ram_mb, if fb_ok { Some((fb().base, fb().size)) } else { None });
     let s = sctlr();
     println!("mmu: SCTLR {:#010x}, {} MiB RAM mapped, peripherals at {:#x}", s, ram_mb, PERI);
     c.check("MMU, data cache, instruction cache and branch prediction are on", s & (1 | 4 | 0x800 | 0x1000) == (1 | 4 | 0x800 | 0x1000));
@@ -424,6 +544,23 @@ extern "C" fn kmain(r0: u32, r1: u32, r2: u32) -> ! {
     }
     let (a, b) = unsafe { (read_volatile(ALIAS_PA as *const u32), read_volatile((ALIAS_PA + 4) as *const u32)) };
     c.check("aliased section: a write at 0xc0000000 reads back at physical 0x200000", a == 0xdead_beef && b == 0x1234_5678);
+
+    if fb_ok {
+        // Draw one glyph in the last cell with the MMU and caches on, then count the lit pixels back.
+        let f = fb();
+        fb_glyph(f.cols - 1, f.rows - 1, b'#');
+        let mut lit = 0u32;
+        for gy in 0..16u32 {
+            for gx in 0..8u32 {
+                if unsafe { read_volatile((f.base + ((f.rows - 1) * 16 + gy) * f.pitch + ((f.cols - 1) * 8 + gx) * 4) as *const u32) } != 0 {
+                    lit += 1;
+                }
+            }
+        }
+        let want: u32 = FONT[b'#' as usize * 16..b'#' as usize * 16 + 16].iter().map(|b| b.count_ones()).sum();
+        c.check("frame buffer: a glyph drawn with the MMU on reads back with the right number of lit pixels", lit == want && lit > 0);
+        fb_glyph(f.cols - 1, f.rows - 1, b' '); // wipe the test glyph
+    }
 
     let _ = unsafe { read_volatile(0xe000_0000 as *const u32) }; // unmapped: translation fault
     let (n, fsr, far) = (DABT_COUNT.load(Ordering::Relaxed), DABT_DFSR.load(Ordering::Relaxed), DABT_DFAR.load(Ordering::Relaxed));
@@ -446,5 +583,6 @@ extern "C" fn kmain(r0: u32, r1: u32, r2: u32) -> ! {
     } else {
         println!("ARM32 BOOT FAIL");
     }
-    reset()
+    println!("halted: the board stays here; switch it off to stop");
+    halt()
 }

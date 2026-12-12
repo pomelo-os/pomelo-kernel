@@ -1,13 +1,15 @@
 # Pomelo arm32 階段 0:樹莓派 1 / Zero 的 SD 卡包
 
-這是一個**開機測試**,不是完整的作業系統。它只會在序列埠印出檢查結果,沒有行程、使用者模式、檔案系統。
+這是一個**開機測試**,不是完整的作業系統。它只會在螢幕(HDMI)和序列埠印出檢查結果,沒有行程、使用者模式、檔案系統。
 **從沒在實體板子上跑過**,只在 QEMU(`raspi1ap`)測過。細節和限制見 `docs/ARM32.md`。
+結果會同時印在 **HDMI 螢幕**和序列埠上,所以只接螢幕就看得到。
 
 適用:Raspberry Pi 1 A/B/A+/B+、Zero、Zero W(BCM2835)。Pi 2 以後請不要用這包。
 
 ## 你需要
 * 一張 SD 卡(內容會被清掉),讀卡機。
-* **3.3 V 的 USB 序列線**(CP2102、FT232、CH340 等,必須是 3.3 V,不能接 5 V)。**沒有序列線就看不到任何輸出**:這個版本不會亮燈、不會出 HDMI 畫面。
+* 一台接 HDMI 的螢幕(或電視)。
+* 選配:**3.3 V 的 USB 序列線**(CP2102、FT232、CH340 等,必須是 3.3 V,不能接 5 V),可以看韌體的開機訊息。
 
 ## 包裡有什麼
 | 檔案 | 用途 |
@@ -35,8 +37,30 @@ diskutil eject /dev/disk4
 ```
 (`rdisk4` 的 r 是 raw 裝置,比較快;`bs=4m` 是 macOS 的寫法。)也可以用 Raspberry Pi Imager 的「Use custom」選這個 `.img`。
 
-## 接線與看輸出
-Pi 1 的 40/26 針排針(編號從有方塊焊點、靠 SD 卡那端的角開始):
+## 開機後你會看到什麼(HDMI)
+1. 通電後先出現**彩虹方塊**(韌體畫的)。**這證明 SD 卡和韌體都正常。** 如果連彩虹方塊都沒有,問題在卡、檔案、電源或螢幕,還沒到 Pomelo。
+2. 之後螢幕切成黑底白字,印出:
+```
+Pomelo OS arm32 phase 0 (ARMv6, Raspberry Pi 1 class)
+screen: frame buffer 640x480 ...
+cpu: MIDR 0x410fb767 ...
+ok   CPU is an ARM1176 ...
+...
+11 checks, 0 failed
+ARM32 BOOT OK
+halted: the board stays here; switch it off to stop
+```
+3. 然後**停在那裡**(板子不會重啟),拔電源就結束。
+
+## 結果怎麼判讀(請拍照或把看到的字貼回來)
+* 有彩虹方塊,之後黑畫面或沒有文字:韌體跑了,但 Pomelo 沒有成功建立畫面或沒有執行到那裡。如果有序列線,看序列埠。
+* 有文字、全是 `ok`、最後 `ARM32 BOOT OK`:Pi 1 的第一次真機開機成功。
+* 有 `FAIL` 行:拍下那一行,就是真機和模擬器的差異。
+* 螢幕出現「FATAL exception」:拍下位址。
+* 沒有彩虹方塊:換電源(Pi 1 要 5 V 1 A 以上)、重做卡、確認是 MBR + FAT、確認檔案在根目錄。
+
+## 序列線(選配)
+可以看到韌體本身的開機訊息(`uart_2ndstage=1`),也能把輸出存成文字。Pi 1 排針(編號從靠 SD 卡那端、有方形焊墊的角開始):
 
 | 序列線 | Pi 排針 |
 |---|---|
@@ -44,26 +68,7 @@ Pi 1 的 40/26 針排針(編號從有方塊焊點、靠 SD 卡那端的角開始
 | RX(序列線收) | 8(GPIO14,Pi 的 TX) |
 | TX(序列線送) | 10(GPIO15,Pi 的 RX) |
 
-不要接 5 V。電腦端:`screen /dev/tty.usbserial-XXXX 115200`(`ls /dev/tty.usb*` 找名稱),8N1。結束 `screen`:Ctrl-A 然後 K。
-
-## 預期看到什麼
-先出現韌體的開機訊息(`uart_2ndstage=1`),然後是:
-```
-Pomelo OS arm32 phase 0 (ARMv6, Raspberry Pi 1 class)
-boot: r0=... uart clock request answered
-cpu: MIDR 0x410fb767 ...
-ok   CPU is an ARM1176 ...
-...
-ARM32 BOOT OK
-```
-之後板子會**自己重啟並再印一輪**(這是設計:用看門狗重啟當作結束),所以輸出會一直循環。
-
-## 結果怎麼判讀(請把看到的貼回來)
-* 韌體訊息有、Pomelo 的字沒有:韌體找到卡但沒跑起我們的程式,或序列埠設定不對。把韌體訊息貼回來。
-* Pomelo 的字是亂碼:鮑率不對(UART 時脈沒有照預期)。貼回來,可以改。
-* 有字但有 `FAIL` 行:貼那一行,就是真機和模擬器的差異。
-* 什麼都沒有:先檢查接線 TX/RX 有沒有接反、序列線是不是 3.3 V、SD 卡是否 MBR + FAT。
-* 看到 `ARM32 BOOT OK`:Pi 1 的第一次真機開機成功。
+不要接 5 V。電腦端:`screen /dev/tty.usbserial-XXXX 115200`,8N1;結束 `screen`:Ctrl-A 然後 K。如果序列埠的字是亂碼,是鮑率問題,請告訴我。
 
 ## 重新產生這個包
 ```
