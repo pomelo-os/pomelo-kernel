@@ -15,7 +15,7 @@ for mode in flat elf; do
     if [ $mode = flat ]; then set -- -device loader,file="$OUT/kernel.img",addr=0x8000,cpu-num=0; else set -- -kernel "$OUT/pomelo-arm32.elf"; fi
     qemu-system-arm -M raspi1ap "$@" -serial file:"$L" -display none -no-reboot </dev/null >/dev/null 2>&1 &
     q=$!; t=0
-    while [ $t -lt 100 ] && kill -0 $q 2>/dev/null && ! grep -q 'halted:' "$L" 2>/dev/null; do sleep 0.1; t=$((t+1)); done
+    while [ $t -lt 300 ] && kill -0 $q 2>/dev/null && ! grep -q 'halted:' "$L" 2>/dev/null; do sleep 0.1; t=$((t+1)); done
     kill $q 2>/dev/null || true; wait $q 2>/dev/null || true; sed -i 's/\r//' "$L"
     n=$(grep -c '^ok  ' "$L" || true)
     if grep -q '^ARM32 BOOT OK' "$L" && ! grep -q '^FAIL' "$L"; then echo "$mode run $i: PASS ($n checks)"; else echo "$mode run $i: FAIL"; sed -n '1,40p' "$L"; bad=1; fi

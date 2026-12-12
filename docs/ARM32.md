@@ -34,6 +34,13 @@ Pi 2 (v1.1, ARMv7) and the 32-bit-only models are not covered either; the Pi 2 v
 * The repository's cargo config replaces crates.io by `vendor/`, which lacks what `-Z build-std` needs for `core`: `build-arm32.sh` copies the crate to a
   temporary directory and builds there with the host's registry cache (the same trick as the UEFI loader).
 
+## First report from a board (2026-12-12)
+A Pi 1 with the first HDMI version showed the firmware's rainbow splash (so the card, `config.txt` and the firmware work) and a yellow lightning bolt (under-voltage warning: the
+power supply gave less than about 4.63 V), and no text.  Not known: whether the kernel ran at all.  Suspect: the mailbox buffer was given to the VideoCore as a plain physical
+address (the cached alias 0x0); the documented address for the BCM2835 property mailbox is the uncached alias 0xc0000000.  QEMU accepts every alias, so the tests could not tell.
+Change: the three aliases are tried in turn (the answered one is remembered and printed), and the activity LED shows progress codes (1 = kernel running, 2/6 = mailbox
+answered / not, 3/5 = frame buffer / none, then a slow or a fast blink) so that the next report needs neither a serial adapter nor a picture.  Whether this fixes it is not known.
+
 ## NOT verified (read before putting it on a board)
 * **Never run on silicon.**  Everything above is QEMU TCG: QEMU does not model the caches, cache maintenance, the real timing of the GPIO pull sequence,
   the UART baud divisor, or the VideoCore.  Register offsets and sequences are from the BCM2835 peripherals manual and ARM1176 TRM from memory.

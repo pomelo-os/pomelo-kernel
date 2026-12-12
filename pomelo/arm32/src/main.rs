@@ -6,6 +6,7 @@
 //! mailbox property calls (board revision, ARM memory, UART clock, frame buffer), the 1 MHz system timer, exception vectors (undefined
 //! instruction and data abort are survivable), the MMU with 1 MiB sections and caches (identity map of RAM, device mapping of the
 //! peripherals and the frame buffer, one aliased section as a test).  At the end it halts with the output left on the screen.
+//! Progress is also shown on the activity LED (blink codes) for the case of no serial adapter and no picture.
 //! What it does not do: processes, a heap, interrupts, a file system, user mode, SMP (the chip has one core).
 //!
 //! Exercised under QEMU `raspi1ap` only; never on silicon.  Register addresses and sequences come from the BCM2835 peripherals manual
@@ -272,9 +273,15 @@ fn uart_init(ibrd: u32, fbrd: u32) {
 struct Msg([u32; 16]);
 static mut MSG: Msg = Msg([0; 16]);
 
-/// Send the property buffer at `buf` (16-byte aligned, ARM physical) on channel 8 and wait for the answer to the same buffer.
-fn mbox_call(buf: *mut u32) -> bool {
-    let word = (buf as u32 & !0xf) | 8; // channel 8: property tags, ARM to VideoCore
+/// The VideoCore sees ARM memory through four aliases of the bus address space; the property mailbox wants the uncached one
+/// (0xc0000000) on the BCM2835.  QEMU accepts all of them, so the first version used the plain physical address and could not
+/// tell: the three are tried in turn and the one that was answered is remembered (`MBOX_ALIAS`, printed in the log).
+static MBOX_ALIAS: AtomicU32 = AtomicU32::new(0xc000_0000);
+const ALIASES: [u32; 3] = [0xc000_0000, 0x4000_0000, 0x0000_0000];
+
+/// One attempt: send the property buffer at `buf` on channel 8 with the bus alias `alias`, wait for the answer to the same buffer.
+fn mbox_try(buf: *mut u32, alias: u32, wait: u32) -> bool {
+    let word = ((buf as u32 & !0xf) | alias) | 8;
     let mut spin = 0u32;
     while rd(MBOX + 0x18) & 0x8000_0000 != 0 {
         spin += 1;
@@ -283,18 +290,32 @@ fn mbox_call(buf: *mut u32) -> bool {
         }
     }
     wr(MBOX + 0x20, word);
+    spin = 0;
     loop {
-        spin = 0;
         while rd(MBOX + 0x18) & 0x4000_0000 != 0 {
             spin += 1;
-            if spin > 20_000_000 {
+            if spin > wait {
                 return false;
             }
         }
         if rd(MBOX) == word {
+            return true; // other words (an answer to an earlier attempt) are skipped
+        }
+    }
+}
+
+fn mbox_call(buf: *mut u32) -> bool {
+    let first = MBOX_ALIAS.load(Ordering::Relaxed);
+    if mbox_try(buf, first, 3_000_000) {
+        return true;
+    }
+    for a in ALIASES {
+        if a != first && mbox_try(buf, a, 3_000_000) {
+            MBOX_ALIAS.store(a, Ordering::Relaxed);
             return true;
         }
     }
+    false
 }
 
 /// One mailbox property call with a single tag.  `req` are the request words, `resp` how many words the answer has.
@@ -321,17 +342,59 @@ fn micros() -> u32 {
     rd(SYST + 0x04) // CLO: low 32 bits of the 1 MHz counter
 }
 
-/// Stop for good, with the last output left on the screen and the serial port.
-fn halt() -> ! {
+
+/// The activity LED as a progress indicator when there is neither a serial adapter nor a screen: GPIO16 (Pi 1 B) and GPIO47 (A+, B+, Zero)
+/// are both driven, in the same direction, so it blinks whatever the polarity of the board.
+fn led_init() {
+    let mut s = rd(GPIO + 0x04); // GPFSEL1, pin 16 in bits 18..20
+    s = (s & !(7 << 18)) | (1 << 18);
+    wr(GPIO + 0x04, s);
+    let mut s4 = rd(GPIO + 0x10); // GPFSEL4, pin 47 in bits 21..23
+    s4 = (s4 & !(7 << 21)) | (1 << 21);
+    wr(GPIO + 0x10, s4);
+}
+
+fn led(on: bool) {
+    if on {
+        wr(GPIO + 0x1c, 1 << 16);
+        wr(GPIO + 0x20, 1 << 15);
+    } else {
+        wr(GPIO + 0x28, 1 << 16);
+        wr(GPIO + 0x2c, 1 << 15);
+    }
+}
+
+fn wait_us(us: u32) {
+    let t = micros();
+    while micros().wrapping_sub(t) < us {}
+}
+
+/// `n` short blinks, then a pause: a progress code (see docs/ARM32-PI1-SD.md).
+fn led_code(n: u32) {
+    for _ in 0..n {
+        led(true);
+        wait_us(100_000);
+        led(false);
+        wait_us(100_000);
+    }
+    wait_us(600_000);
+}
+
+/// Stop for good, with the last output left on the screen and the serial port.  The LED blinks slowly (1 Hz) when all went well and fast (5 Hz) when not.
+fn halt(ok: bool) -> ! {
+    let half = if ok { 500_000 } else { 100_000 };
     loop {
-        unsafe { asm!("mcr p15, 0, {0}, c7, c0, 4", in(reg) 0u32) } // wait for interrupt (interrupts are masked: sleeps forever)
+        led(true);
+        wait_us(half);
+        led(false);
+        wait_us(half);
     }
 }
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     println!("PANIC: {}", info);
-    halt()
+    halt(false)
 }
 
 static UNDEF_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -361,7 +424,7 @@ extern "C" fn on_dabt(_lr: u32) {
 #[unsafe(no_mangle)]
 extern "C" fn on_fatal(lr: u32, kind: u32) -> ! {
     println!("FATAL exception ({}) at lr={:#x}", if kind == 1 { "prefetch abort" } else { "unexpected" }, lr);
-    halt()
+    halt(false)
 }
 
 /// Copy the vector table to address 0 and give the undefined and abort modes their stacks.
@@ -458,13 +521,17 @@ impl Checks {
 extern "C" fn kmain(r0: u32, r1: u32, r2: u32) -> ! {
     // The serial port first: ask the firmware for a 4 MHz UART clock (the Pi 1 firmware default is not the same on every version),
     // and fall back to the 48 MHz divisors when it does not answer.
+    led_init();
+    led_code(1); // stage 1: the kernel is running
     let clock_set = prop(0x0003_8002, &[2, 4_000_000, 0], 3).is_some();
+    led_code(if clock_set { 2 } else { 6 }); // stage 2: the firmware answered the mailbox (2) or not (6)
     if clock_set {
         uart_init(2, 11); // 4 MHz / (16 * 115200) = 2.17
     } else {
         uart_init(26, 3); // 48 MHz
     }
     let fb_ok = fb_init(640, 480);
+    led_code(if fb_ok { 3 } else { 5 }); // stage 3: the frame buffer was given (3) or not (5)
     println!();
     println!("Pomelo OS arm32 phase 0 (ARMv6, Raspberry Pi 1 class)");
     if fb_ok {
@@ -473,6 +540,7 @@ extern "C" fn kmain(r0: u32, r1: u32, r2: u32) -> ! {
     } else {
         println!("screen: the firmware gave no frame buffer (serial port only)");
     }
+    println!("mailbox alias used: {:#x}", MBOX_ALIAS.load(Ordering::Relaxed));
     println!("boot: r0={:#x} r1={:#x} (machine type) r2={:#x} (tags or device tree), uart clock request {}", r0, r1, r2, if clock_set { "answered" } else { "unanswered" });
     let mut c = Checks { run: 0, bad: 0 };
 
@@ -584,5 +652,5 @@ extern "C" fn kmain(r0: u32, r1: u32, r2: u32) -> ! {
         println!("ARM32 BOOT FAIL");
     }
     println!("halted: the board stays here; switch it off to stop");
-    halt()
+    halt(c.bad == 0)
 }
