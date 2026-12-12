@@ -41,9 +41,10 @@ diskutil eject /dev/diskN
 
 ## USB 鍵盤
 * 鍵盤請插 Pi 3 的任一個 USB 孔(Pi 3 的 USB 孔都接在 LAN9514 集線器後面)。開機後等 `usb:` 那幾行出現再打字。
+* **第一次真機結果(12-12)**:控制器、高速集線器 LAN9514(0424:9514)、內建網路晶片(0424:ec00)都正常列舉;但 4 個 USB 孔當時都回報 `empty`(沒偵測到鍵盤)。
 * 正常會看到:`usb: DesignWare core … root port high speed`、`usb: address 1 … class 9 high speed`(集線器)、`usb: hub 1: 5 port(s)`、`usb: address N … HID boot keyboard`、`usb: enumeration done … 1 keyboard(s), typing works`。
 * 低速/全速的鍵盤要透過集線器的 split transaction,這一段**從沒在真機上跑過**(QEMU 的模擬集線器是全速,測不到)。失敗時 `usb:` 行會寫出停在哪一步和 hcint 暫存器值,請整段拍下來。
-* 支援:HID 開機協定鍵盤、Shift、Ctrl+字母、CapsLock(沒有 LED)、方向鍵、Delete、長按重複。不支援:滑鼠、無線接收器以外的複合裝置、熱插拔(要開機前就插好)。
+* 支援:HID 開機協定鍵盤、Shift、Ctrl+字母、CapsLock(沒有 LED)、方向鍵、Delete、長按重複。集線器的 4 個孔每秒重新掃描一次,所以開機後再插鍵盤也行(`usb: hub 1 port N: status …` 會顯示變化)。不支援:滑鼠、複合裝置。
 
 ## 請拍照回報
 * 有彩虹但之後沒文字:韌體跑了,核心沒到畫面;告訴我(最好接序列線看 `uart_2ndstage` 的訊息)。

@@ -99,7 +99,11 @@ fn wait_for(ms: u64, f: impl Fn() -> bool) -> bool {
         if crate::timer::now() >= end {
             return false;
         }
-        udelay(100);
+        if ms >= 50 {
+            msleep(2); // long waits give the CPU back (a kernel thread that spins for seconds trips the tick-stall watchdog)
+        } else {
+            udelay(100);
+        }
     }
 }
 
@@ -390,7 +394,23 @@ fn core_up() -> Result<u8, &'static str> {
 
 // ---- enumeration -------------------------------------------------------------------------------------------------
 
+struct HubState {
+    dev: Dev,
+    n: u8,
+    /// Bit p: something was enumerated on port p.
+    present: u8,
+    last: [u16; 8],
+}
+
+struct Ctx {
+    next: u8,
+    kbds: Vec<Kbd>,
+    hubs: Vec<HubState>,
+}
+
 struct Kbd {
+    parent: u8,
+    port: u8,
     dev: Dev,
     ep: u8,
     mps: u16,
@@ -404,7 +424,8 @@ struct Kbd {
 
 const SPEED: [&str; 3] = ["high", "full", "low"];
 
-fn enumerate(speed: u8, hub: u8, hub_speed: u8, port: u8, next_addr: &mut u8, kbds: &mut Vec<Kbd>, depth: u32) {
+fn enumerate(speed: u8, hub: u8, hub_speed: u8, port: u8, cx: &mut Ctx, depth: u32) {
+    let parent = hub;
     // Split transactions only where a slow device hangs below a HIGH-speed hub; a full-speed hub (QEMU's root hub) talks to it directly.
     let hub = if hub != 0 && hub_speed == 0 && speed != 0 { hub } else { 0 };
     let mut d = Dev { addr: 0, speed, mps0: if speed == 0 { 64 } else { 8 }, hub, port };
@@ -424,8 +445,8 @@ fn enumerate(speed: u8, hub: u8, hub_speed: u8, port: u8, next_addr: &mut u8, kb
             return;
         }
     }
-    let addr = *next_addr;
-    *next_addr += 1;
+    let addr = cx.next;
+    cx.next = cx.next.wrapping_add(1).max(1);
     if let Err(e) = control(&d, [0x00, 5, addr, 0, 0, 0, 0, 0]) {
         crate::println!("usb: port {}: SET_ADDRESS failed: {}", port, e);
         return;
@@ -448,7 +469,7 @@ fn enumerate(speed: u8, hub: u8, hub_speed: u8, port: u8, next_addr: &mut u8, kb
     crate::println!("usb: address {} on port {}: {:04x}:{:04x} class {} {} speed, ep0 {} bytes{}", addr, port, vid, pid, class, SPEED[speed as usize % 3], d.mps0, if d.hub != 0 && speed != 0 { ", via split" } else { "" });
     if class == 9 {
         if depth < 2 {
-            hub_ports(&d, next_addr, kbds, depth);
+            hub_ports(&d, cx, depth);
         }
         return;
     }
@@ -496,7 +517,7 @@ fn enumerate(speed: u8, hub: u8, hub_speed: u8, port: u8, next_addr: &mut u8, kb
     let _ = control(&d, [0x21, 0x0b, 0, 0, iface, 0, 0, 0]); // SET_PROTOCOL: boot (some keyboards stall this)
     let _ = control(&d, [0x21, 0x0a, 0, 0, iface, 0, 0, 0]); // SET_IDLE: only on change
     crate::println!("usb: address {}: HID boot keyboard, interface {}, interrupt endpoint {} ({} bytes)", addr, iface, epn, mps);
-    kbds.push(Kbd { dev: d, ep: epn, mps: mps.clamp(8, 64), toggle: false, prev: [0; 8], held: 0, held_since: 0, last_repeat: 0, errors: 0 });
+    cx.kbds.push(Kbd { parent, port, dev: d, ep: epn, mps: mps.clamp(8, 64), toggle: false, prev: [0; 8], held: 0, held_since: 0, last_repeat: 0, errors: 0 });
 }
 
 fn port_status(hub: &Dev, port: u8) -> Option<(u16, u16)> {
@@ -506,52 +527,73 @@ fn port_status(hub: &Dev, port: u8) -> Option<(u16, u16)> {
     }
 }
 
-fn hub_ports(hub: &Dev, next_addr: &mut u8, kbds: &mut Vec<Kbd>, depth: u32) {
+fn hub_ports(hub: &Dev, cx: &mut Ctx, depth: u32) {
     if let Err(e) = control(hub, [0x00, 9, 1, 0, 0, 0, 0, 0]) {
         crate::println!("usb: hub {}: SET_CONFIGURATION failed: {}", hub.addr, e);
         return;
     }
     let nports = match control(hub, [0xa0, 6, 0, 0x29, 0, 0, 9, 0]) {
-        Ok(n) if n >= 6 => (data(2), data(5) as u64 * 2),
+        Ok(n) if n >= 6 => (data(2).min(7), data(5) as u64 * 2),
         _ => {
             crate::println!("usb: hub {}: no hub descriptor", hub.addr);
             return;
         }
     };
     crate::println!("usb: hub {}: {} port(s), power-good {} ms", hub.addr, nports.0, nports.1);
-    for p in 1..=nports.0.min(7) {
+    for p in 1..=nports.0 {
         let _ = control(hub, [0x23, 3, 8, 0, p, 0, 0, 0]); // SET_FEATURE PORT_POWER
     }
     msleep(nports.1.max(100) + 400);
-    for p in 1..=nports.0.min(7) {
-        let Some((st, _)) = port_status(hub, p) else {
+    cx.hubs.push(HubState { dev: *hub, n: nports.0, present: 0, last: [0xffff; 8] });
+    let idx = cx.hubs.len() - 1;
+    for p in 1..=nports.0 {
+        check_port(idx, p, cx, depth);
+    }
+}
+
+/// Look at one hub port: a new connection is reset and enumerated, a removal forgets the keyboard that was there.  Logs when the status word changes.
+fn check_port(idx: usize, p: u8, cx: &mut Ctx, depth: u32) {
+    let hub = cx.hubs[idx].dev;
+    let Some((st, _)) = port_status(&hub, p) else {
+        if cx.hubs[idx].last[p as usize] != 0xfffe {
+            cx.hubs[idx].last[p as usize] = 0xfffe;
             crate::println!("usb: hub {} port {}: status unreadable", hub.addr, p);
-            continue;
-        };
-        if st & 1 == 0 {
-            crate::println!("usb: hub {} port {}: empty (status {:#06x})", hub.addr, p, st);
-            continue;
         }
-        let _ = control(hub, [0x23, 3, 4, 0, p, 0, 0, 0]); // SET_FEATURE PORT_RESET
+        return;
+    };
+    if cx.hubs[idx].last[p as usize] != st {
+        cx.hubs[idx].last[p as usize] = st;
+        crate::println!("usb: hub {} port {}: status {:#06x}{}", hub.addr, p, st, if st & 1 != 0 { " (device connected)" } else { " (empty)" });
+    }
+    let bit = 1u8 << p;
+    if st & 1 != 0 && cx.hubs[idx].present & bit == 0 {
+        cx.hubs[idx].present |= bit;
+        msleep(100); // debounce
+        let _ = control(&hub, [0x23, 3, 4, 0, p, 0, 0, 0]); // SET_FEATURE PORT_RESET
         let mut st2 = 0;
         for _ in 0..50 {
             msleep(10);
-            if let Some((s, _)) = port_status(hub, p) {
+            if let Some((s, _)) = port_status(&hub, p) {
                 st2 = s;
                 if s & (1 << 4) == 0 && s & 2 != 0 {
                     break;
                 }
             }
         }
-        let _ = control(hub, [0x23, 1, 20, 0, p, 0, 0, 0]); // CLEAR_FEATURE C_PORT_RESET
-        let _ = control(hub, [0x23, 1, 16, 0, p, 0, 0, 0]); // CLEAR_FEATURE C_PORT_CONNECTION
+        let _ = control(&hub, [0x23, 1, 20, 0, p, 0, 0, 0]); // CLEAR_FEATURE C_PORT_RESET
+        let _ = control(&hub, [0x23, 1, 16, 0, p, 0, 0, 0]); // CLEAR_FEATURE C_PORT_CONNECTION
         if st2 & 2 == 0 {
             crate::println!("usb: hub {} port {}: did not enable after reset (status {:#06x})", hub.addr, p, st2);
-            continue;
+            return;
         }
         let speed = if st2 & (1 << 10) != 0 { 0 } else if st2 & (1 << 9) != 0 { 2 } else { 1 };
         msleep(20);
-        enumerate(speed, hub.addr, hub.speed, p, next_addr, kbds, depth + 1);
+        enumerate(speed, hub.addr, hub.speed, p, cx, depth + 1);
+    } else if st & 1 == 0 && cx.hubs[idx].present & bit != 0 {
+        cx.hubs[idx].present &= !bit;
+        let before = cx.kbds.len();
+        cx.kbds.retain(|k| !(k.parent == hub.addr && k.port == p));
+        crate::println!("usb: hub {} port {}: unplugged{}", hub.addr, p, if cx.kbds.len() < before { " (keyboard gone)" } else { "" });
     }
 }
 
@@ -662,8 +704,10 @@ extern "C" fn usb_thread() -> ! {
 fn run() {
     let Some((start, len)) = *CFG.lock() else { return };
     let t0 = crate::timer::now();
-    if !crate::drivers::vcfb::power_on(3) {
-        crate::println!("usb: the firmware did not power the USB controller (mailbox) - trying anyway");
+    match crate::drivers::vcfb::power_on(3) {
+        Some(st) if st & 1 != 0 => {}
+        Some(st) => crate::println!("usb: the firmware answered the power request with state {:#x} (bit 0 = on) - trying anyway", st),
+        None => crate::println!("usb: the mailbox did not answer the power request - trying anyway"),
     }
     let Ok(va) = crate::mm::paging::ioremap(start, len.min(0x1000).max(0x1000)) else {
         crate::println!("usb: cannot map the controller at {:#x}", start);
@@ -683,16 +727,21 @@ fn run() {
         }
     };
     crate::println!("usb: DesignWare core {:#010x} at {:#x}, root port {} speed, host mode, DMA", id, start, SPEED[speed as usize % 3]);
-    let mut kbds: Vec<Kbd> = Vec::new();
-    let mut next = 1u8;
-    enumerate(speed, 0, 0, 1, &mut next, &mut kbds, 0);
-    crate::println!("usb: enumeration done in {} ms: {} keyboard(s){}", (crate::timer::now() - t0) / (crate::timer::frequency() / 1000).max(1), kbds.len(), if kbds.is_empty() { " - nothing to poll" } else { ", typing works" });
-    if kbds.is_empty() {
-        return;
-    }
+    let mut cx = Ctx { next: 1, kbds: Vec::new(), hubs: Vec::new() };
+    enumerate(speed, 0, 0, 1, &mut cx, 0);
+    crate::println!("usb: enumeration done in {} ms: {} keyboard(s){}", (crate::timer::now() - t0) / (crate::timer::frequency() / 1000).max(1), cx.kbds.len(), if cx.kbds.is_empty() { " - none yet, the ports are looked at again every second" } else { ", typing works" });
     let mut logged = 0;
+    let mut next_scan = crate::timer::deadline_ms(1000);
     loop {
-        for k in kbds.iter_mut() {
+        if crate::timer::now() >= next_scan {
+            next_scan = crate::timer::deadline_ms(1000);
+            for idx in 0..cx.hubs.len() {
+                for p in 1..=cx.hubs[idx].n {
+                    check_port(idx, p, &mut cx, 1);
+                }
+            }
+        }
+        for k in cx.kbds.iter_mut() {
             let (dev, ep, mps) = (k.dev, k.ep, k.mps);
             let pid = if k.toggle { PID_DATA1 } else { PID_DATA0 };
             match packet(&dev, ep, true, T_INTERRUPT, pid, DATA_OFF, 8, mps) {

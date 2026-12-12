@@ -148,10 +148,10 @@ pub fn init(p: &Platform) {
 static MB: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Ask the firmware to power a device (property tag 0x28001: 3 = the USB host controller) and wait for it.  After `init`, one caller at a time.
-pub fn power_on(device: u32) -> bool {
+pub fn power_on(device: u32) -> Option<u32> {
     let mb = MB.load(Ordering::Acquire);
     if mb == 0 {
-        return false;
+        return None;
     }
     let msg = MSG.0.get() as *mut u32;
     let req: [u32; 8] = [32, 0, 0x0002_8001, 8, 0, device, 3, 0];
@@ -159,7 +159,7 @@ pub fn power_on(device: u32) -> bool {
         unsafe { write_volatile(msg.add(i), req.get(i).copied().unwrap_or(0)) };
     }
     let phys = crate::mm::paging::kernel_virt_to_phys(msg as u64);
-    mailbox(mb, msg, phys) && unsafe { read_volatile(msg.add(6)) } & 1 != 0
+    if mailbox(mb, msg, phys) { Some(unsafe { read_volatile(msg.add(6)) }) } else { None }
 }
 
 fn clear_row(f: &Fb, row: u32) {
