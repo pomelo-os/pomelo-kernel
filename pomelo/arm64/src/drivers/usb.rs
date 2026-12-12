@@ -704,11 +704,7 @@ extern "C" fn usb_thread() -> ! {
 fn run() {
     let Some((start, len)) = *CFG.lock() else { return };
     let t0 = crate::timer::now();
-    match crate::drivers::vcfb::power_on(3) {
-        Some(st) if st & 1 != 0 => {}
-        Some(st) => crate::println!("usb: the firmware answered the power request with state {:#x} (bit 0 = on) - trying anyway", st),
-        None => crate::println!("usb: the mailbox did not answer the power request - trying anyway"),
-    }
+    // No firmware power request: the Pi firmware leaves the USB core powered (the controller answers below), and the mailbox call spun long enough to trip the tick-stall watchdog.
     let Ok(va) = crate::mm::paging::ioremap(start, len.min(0x1000).max(0x1000)) else {
         crate::println!("usb: cannot map the controller at {:#x}", start);
         return;
