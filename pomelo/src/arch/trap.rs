@@ -771,7 +771,7 @@ extern "C" fn trap_handler(tf: &mut TrapFrame) {
             };
             // A fault on a present page the table already permits is a stale TLB entry the first time (handled: `invlpg`).  If the
             // same instruction takes the same fault again and again, nothing will ever change: SIGSEGV instead of a silent loop.
-            let res = if matches!(res, Fault::Handled) && pf_spurious_repeat(&task::current_thread().pf_spurious, spurious, tf.rip, addr, tf.error) {
+            let res = if matches!(res, Fault::Handled) && pf_spurious_repeat(&task::current_thread().pf_spurious, spurious, tf.rip, addr, tf.error, cpu::rdtsc()) {
                 Fault::Segv
             } else {
                 res
@@ -827,18 +827,27 @@ extern "C" fn trap_handler(tf: &mut TrapFrame) {
 /// Consecutive identical faults on an already-permitted page that are still taken as "stale TLB entry" before the access is
 /// declared unrecoverable (the local entry is flushed by the first one, so even a second is already suspicious).
 const PF_SPURIOUS_LIMIT: u64 = 3;
+/// Cycles (about 20 microseconds): repeats further apart than this do not count as a loop.
+const PF_SPURIOUS_WINDOW: u64 = 50_000;
 
 /// The page-fault loop guard.  `state` is [rip, address, error, count]; `spurious` says the page table needed no repair for this
 /// fault.  Returns true when the same fault came back `PF_SPURIOUS_LIMIT` times in a row (the fault must then be fatal).  Any
 /// fault that did need repair (lazy page, copy on write, ...) or a different fault resets the count, so COW and demand paging
 /// can never trip it.
-pub fn pf_spurious_repeat(state: &[core::sync::atomic::AtomicU64; 4], spurious: bool, rip: u64, addr: u64, error: u64) -> bool {
+pub fn pf_spurious_repeat(state: &[core::sync::atomic::AtomicU64; 5], spurious: bool, rip: u64, addr: u64, error: u64, now: u64) -> bool {
     use core::sync::atomic::Ordering::Relaxed;
     if !spurious {
         state[3].store(0, Relaxed);
         return false;
     }
-    let same = state[3].load(Relaxed) != 0 && state[0].load(Relaxed) == rip && state[1].load(Relaxed) == addr && state[2].load(Relaxed) == error;
+    // A real loop faults again within a microsecond or two; the same fault long after the previous one is new progress (a page that
+    // another CPU mapped just before this CPU looked, in a program that maps and unmaps the same address over and over).
+    let same = state[3].load(Relaxed) != 0
+        && state[0].load(Relaxed) == rip
+        && state[1].load(Relaxed) == addr
+        && state[2].load(Relaxed) == error
+        && now.wrapping_sub(state[4].load(Relaxed)) <= PF_SPURIOUS_WINDOW;
+    state[4].store(now, Relaxed);
     let n = if same { state[3].load(Relaxed) + 1 } else { 1 };
     state[0].store(rip, Relaxed);
     state[1].store(addr, Relaxed);
@@ -850,7 +859,7 @@ pub fn pf_spurious_repeat(state: &[core::sync::atomic::AtomicU64; 4], spurious: 
 /// `pf.selftest=1` on the kernel command line: the loop guard's decisions (no hardware needed).
 pub fn pf_selftest() {
     use core::sync::atomic::AtomicU64;
-    let st: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    let st: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
     let mut fail = 0;
     let mut check = |ok: bool, what: &str| {
         crate::println!("pf-selftest: {} {}", if ok { "ok  " } else { "FAIL" }, what);
@@ -858,12 +867,13 @@ pub fn pf_selftest() {
             fail += 1;
         }
     };
-    check(!pf_spurious_repeat(&st, true, 0x1000, 0x2000, 7), "first stale-TLB fault is tolerated");
-    check(!pf_spurious_repeat(&st, true, 0x1000, 0x2000, 7), "second identical one is tolerated");
-    check(pf_spurious_repeat(&st, true, 0x1000, 0x2000, 7), "third identical one is fatal (SIGSEGV instead of a loop)");
-    check(!pf_spurious_repeat(&st, false, 0x1000, 0x2000, 7), "a fault that needed repair (COW / lazy page) is never fatal");
-    check(!pf_spurious_repeat(&st, true, 0x1000, 0x2000, 7), "and resets the count");
-    check(!pf_spurious_repeat(&st, true, 0x1000, 0x3000, 7) && !pf_spurious_repeat(&st, true, 0x1000, 0x2000, 7), "different faults in between reset the count");
+    check(!pf_spurious_repeat(&st, true, 0x1000, 0x2000, 7, 100), "first stale-TLB fault is tolerated");
+    check(!pf_spurious_repeat(&st, true, 0x1000, 0x2000, 7, 200), "second identical one is tolerated");
+    check(pf_spurious_repeat(&st, true, 0x1000, 0x2000, 7, 300), "third identical one is fatal (SIGSEGV instead of a loop)");
+    check(!pf_spurious_repeat(&st, false, 0x1000, 0x2000, 7, 400), "a fault that needed repair (COW / lazy page) is never fatal");
+    check(!pf_spurious_repeat(&st, true, 0x1000, 0x2000, 7, 500), "and resets the count");
+    check(!pf_spurious_repeat(&st, true, 0x1000, 0x3000, 7, 600) && !pf_spurious_repeat(&st, true, 0x1000, 0x2000, 7, 700), "different faults in between reset the count");
+    check(!pf_spurious_repeat(&st, true, 0x1000, 0x2000, 7, 800) && !pf_spurious_repeat(&st, true, 0x1000, 0x2000, 7, 10_000_000) && !pf_spurious_repeat(&st, true, 0x1000, 0x2000, 7, 20_000_000), "the same fault far apart in time is progress, not a loop");
     crate::println!("pf-selftest: {}", if fail == 0 { "PASSED" } else { "FAILED" });
 }
 

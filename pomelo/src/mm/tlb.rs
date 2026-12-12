@@ -2,10 +2,11 @@
 // Copyright (C) 2026 pake <pake@fedora.tw> - https://pomelo-os.org
 //! TLB shoot-down and the record of which address space each CPU runs on (docs/SMP.md, "Phase B log").
 //!
-//! Only the holder of the big kernel lock changes page tables, so at most one shoot-down is in flight: the
-//! request lives in a few global words.  The sender flushes its own TLB, posts the request, sends an IPI to every
-//! CPU that may cache the translations (CPUs whose loaded page-table root is the changed address space, or all
-//! CPUs for kernel mappings) and waits until each has acknowledged.  A CPU that is spinning for the big kernel
+//! Several CPUs may change page tables at once (the big lock no longer covers the memory calls), so several shoot-downs can be in
+//! flight: each lives in one of `NSLOTS` request slots.  The sender flushes its own TLB, takes a slot, posts the request, sends an IPI
+//! to every CPU that may cache the translations (CPUs whose loaded page-table root is the changed address space, or all CPUs for
+//! kernel mappings) and waits until each has acknowledged.  Every CPU has a word of "slots with a request for me" (`TODO`), so a CPU
+//! that is polled or interrupted looks at one cache line of its own and then only at the slots named in it.  A CPU that is spinning for the big kernel
 //! lock with interrupts off answers from its spin loop (`poll`), so the sender never waits for a CPU that cannot
 //! take the IPI.
 
@@ -19,18 +20,28 @@ pub const HALT_VECTOR: u8 = 243;
 
 /// The page-table root each CPU has loaded (0 before it runs a thread).
 static ROOT: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
-/// CPUs that still have to execute the posted request.
-static PENDING: AtomicCpuMask = AtomicCpuMask::new(false);
-static REQ_START: AtomicU64 = AtomicU64::new(0);
-static REQ_END: AtomicU64 = AtomicU64::new(0);
+/// Request slots.  `pending` = CPUs that still have to execute the request.
+const NSLOTS: usize = 32;
+struct Slot {
+    pending: AtomicCpuMask,
+    start: AtomicU64,
+    end: AtomicU64,
+}
+static SLOTS: [crate::sync::CacheAligned<Slot>; NSLOTS] = [const {
+    crate::sync::CacheAligned(Slot { pending: AtomicCpuMask::new(false), start: AtomicU64::new(0), end: AtomicU64::new(0) })
+}; NSLOTS];
+/// Slots in use (bit i = slot i).
+static BUSY: AtomicU64 = AtomicU64::new(0);
+/// Per CPU: slots that hold a request this CPU has not executed yet.
+static TODO: [crate::sync::CacheAligned<AtomicU64>; MAX_CPUS] = [const { crate::sync::CacheAligned(AtomicU64::new(0)) }; MAX_CPUS];
+/// Highest number of shoot-downs seen in flight at once (statistics).
+pub static MAX_INFLIGHT: AtomicU64 = AtomicU64::new(0);
 /// CPUs that have stopped for good (shutdown), and the request to stop.
 static HALTED: AtomicCpuMask = AtomicCpuMask::new(false);
 static HALT_REQ: AtomicBool = AtomicBool::new(false);
 /// The CPU (id + 1) that asked the others to stop: it keeps running, also through `poll()` (the shutdown path flushes the disks
 /// with polled virtio waits, which call `poll()`; without this the initiator halted itself and the power-off hung).
 static HALT_KEEP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-/// Serialises senders: with the big kernel lock narrowed, several CPUs may change page tables at once.
-static SEND_LOCK: AtomicBool = AtomicBool::new(false);
 /// Shoot-downs sent (statistics).
 pub static SHOOTDOWNS: AtomicU64 = AtomicU64::new(0);
 
@@ -59,9 +70,23 @@ pub fn poll() {
         halt_this_cpu();
     }
     let me = gdt::cpu_id();
-    if PENDING.test(me) {
-        flush_here(REQ_START.load(Ordering::Relaxed), REQ_END.load(Ordering::Relaxed));
-        PENDING.clear(me);
+    let mut todo = TODO[me].0.swap(0, Ordering::Acquire);
+    if todo == 0 {
+        return;
+    }
+    // Each request is flushed as asked: merging them into one full flush would miss kernel (global) pages, which a CR3 reload does
+    // not drop.
+    let mut bits = todo;
+    while bits != 0 {
+        let s = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        flush_here(SLOTS[s].0.start.load(Ordering::Relaxed), SLOTS[s].0.end.load(Ordering::Relaxed));
+    }
+    // Acknowledge (after the flush).
+    while todo != 0 {
+        let s = todo.trailing_zeros() as usize;
+        todo &= todo - 1;
+        SLOTS[s].0.pending.clear(me);
     }
 }
 
@@ -88,36 +113,52 @@ fn send(mask: CpuMask, start: u64, end: u64) {
     if mask.is_empty() {
         return;
     }
-    // One request slot: take turns, answering requests of other senders while waiting.
+    // Take a free slot, answering requests of other senders while waiting.
     let t_lock = cpu::rdtsc();
-    while SEND_LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+    let slot = loop {
+        let busy = BUSY.load(Ordering::Relaxed);
+        if busy != u64::MAX >> (64 - NSLOTS) {
+            let s = (!busy).trailing_zeros() as usize;
+            if BUSY.compare_exchange_weak(busy, busy | 1 << s, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+                let inflight = (busy | 1 << s).count_ones() as u64;
+                if inflight > MAX_INFLIGHT.load(Ordering::Relaxed) {
+                    MAX_INFLIGHT.store(inflight, Ordering::Relaxed);
+                }
+                break s;
+            }
+            continue;
+        }
         poll();
         core::hint::spin_loop();
         if cpu::rdtsc().wrapping_sub(t_lock) > (1 << 34) {
             crate::sync::debug::dump_cpus("tlb send lock");
-            panic!("tlb: cpu {me} cannot get the shoot-down slot");
+            panic!("tlb: cpu {me} cannot get a shoot-down slot");
         }
-    }
+    };
+    let sl = &SLOTS[slot].0;
     SHOOTDOWNS.fetch_add(1, Ordering::Relaxed);
-    REQ_START.store(start, Ordering::Relaxed);
-    REQ_END.store(end, Ordering::Relaxed);
-    PENDING.store(&mask);
+    sl.start.store(start, Ordering::Relaxed);
+    sl.end.store(end, Ordering::Relaxed);
+    sl.pending.store(&mask);
     for c in mask.iter() {
+        TODO[c].0.fetch_or(1 << slot, Ordering::AcqRel);
         smp::send_vector(c, TLB_VECTOR);
     }
     let t0 = cpu::rdtsc();
-    while !PENDING.is_empty() {
+    while !sl.pending.is_empty() {
+        // Our own TODO may name other senders' slots: acknowledge them while we wait (they may be waiting for us).
+        poll();
         core::hint::spin_loop();
         if cpu::rdtsc().wrapping_sub(t0) > (1 << 33) {
             // A CPU that was halted meanwhile can never answer.
             for c in HALTED.load().iter() {
-                PENDING.clear(c);
+                sl.pending.clear(c);
             }
             if cpu::rdtsc().wrapping_sub(t0) > (1 << 34) {
                 crate::sync::debug::dump_cpus("tlb shoot-down");
                 panic!(
-                    "tlb: cpu {me} shoot-down not acknowledged (pending {:x?}, sent {:x?}, range {:#x}-{:#x}, what {:#x?})",
-                    PENDING.load().0.iter().filter(|w| **w != 0).collect::<alloc::vec::Vec<_>>(),
+                    "tlb: cpu {me} shoot-down not acknowledged (slot {slot}, pending {:x?}, sent {:x?}, range {:#x}-{:#x}, what {:#x?})",
+                    sl.pending.load().0.iter().filter(|w| **w != 0).collect::<alloc::vec::Vec<_>>(),
                     mask.0.iter().filter(|w| **w != 0).collect::<alloc::vec::Vec<_>>(),
                     start,
                     end,
@@ -126,7 +167,7 @@ fn send(mask: CpuMask, start: u64, end: u64) {
             }
         }
     }
-    SEND_LOCK.store(false, Ordering::Release);
+    BUSY.fetch_and(!(1 << slot), Ordering::Release);
 }
 
 /// Make the page-table change in `[start, end)` of the address space with root `root` visible on every CPU:

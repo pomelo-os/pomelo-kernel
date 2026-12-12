@@ -335,7 +335,7 @@ pub struct Thread {
     pub fault: Spinlock<FaultInfo>,
     /// Page-fault loop guard (`arch::trap::pf_spurious_repeat`): the fault key (rip, address, error code) that was last
     /// found to need no repair, and how many times in a row it came back.
-    pub pf_spurious: [AtomicU64; 4],
+    pub pf_spurious: [AtomicU64; 5],
     /// Saved x87/SSE state while the thread is not running.
     fpu: UnsafeCell<crate::arch::xsave::XArea>,
     kstack: KStack,
@@ -1871,7 +1871,7 @@ fn new_thread(tid: u32, proc: Arc<Process>, parent: Option<&Thread>) -> Result<A
         sleep_resume: AtomicU64::new(0),
         epoll_depth: AtomicU32::new(0),
         fault: Spinlock::new(FaultInfo::default()),
-        pf_spurious: [const { AtomicU64::new(0) }; 4],
+        pf_spurious: [const { AtomicU64::new(0) }; 5],
         fpu: UnsafeCell::new(crate::arch::xsave::XArea::new_init().ok_or(ENOMEM)?),
         kstack,
         ctx_rsp: AtomicU64::new(0),

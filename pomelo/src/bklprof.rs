@@ -148,5 +148,6 @@ pub fn text() -> alloc::string::String {
         }
     }
     let _ = writeln!(s, "# tick_quiet {}", crate::task::TICK_QUIET_N.load(Relaxed));
+    let _ = writeln!(s, "# shootdowns {} max_inflight {}", crate::mm::tlb::SHOOTDOWNS.load(Relaxed), crate::mm::tlb::MAX_INFLIGHT.load(Relaxed));
     s
 }

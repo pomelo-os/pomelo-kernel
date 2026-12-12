@@ -41,8 +41,9 @@ static void worker_body(int id) {
         if (len > 4096) { if (sc(11, (i64)p + 4096, 4096, 0, 0) != 0) bad++; }   // punch a hole in the middle or end
         if (sc(28, (i64)p, 4096, 4, 0) != 0) bad++;                      // DONTNEED the first page
         if (p[0] != 0) bad++;                                            // reads as zero again
-        if (len > 8192) { if (sc(11, (i64)p, len, 0, 0) != 0) bad++; }  // unmap with a hole
-        else { if (sc(11, (i64)p, 4096, 0, 0) != 0) bad++; }
+        // unmap what is still ours: the hole at p+4096 may already belong to another thread
+        if (sc(11, (i64)p, 4096, 0, 0) != 0) bad++;
+        if (len > 8192) { if (sc(11, (i64)p + 8192, len - 8192, 0, 0) != 0) bad++; }
         if (len <= 8192 && len > 4096) { /* second page already unmapped */ }
     }
     __sync_fetch_and_add(&done, 1);
