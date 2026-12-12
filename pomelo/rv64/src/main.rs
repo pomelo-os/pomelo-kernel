@@ -197,6 +197,10 @@ fn insn_len(pc: usize) -> usize { if unsafe { (pc as *const u16).read() } & 3 ==
 const USER_CODE: usize = 0x4000_0000;
 const USER_STACK: usize = 0x4000_1000;
 const USER_TOP: usize = 0x4000_2000;
+const USER_LO: usize = 0x4000_0000;          // user space = the second gigabyte, below the kernel's identity map
+const USER_IMAGE_END: usize = 0x7ff0_0000;   // ELF segments must end below this
+const ESTACK_TOP: usize = 0x8000_0000;       // top of the ELF process's 2-page stack
+static CUR_ROOT: AtomicUsize = AtomicUsize::new(0);
 
 static CUR_PID: AtomicUsize = AtomicUsize::new(0);
 static EXIT_CODE: AtomicUsize = AtomicUsize::new(0);
@@ -206,8 +210,37 @@ static KSATP: AtomicUsize = AtomicUsize::new(0);
 static NEXT_PROG: AtomicUsize = AtomicUsize::new(0);
 static GOOD: AtomicUsize = AtomicUsize::new(0);
 
-/// Copies from user memory with a range check (the kernel runs with SUM set while a process is current).
-fn user_range_ok(p: usize, n: usize) -> bool { n <= 256 && p >= USER_CODE && p.checked_add(n).is_some_and(|e| e <= USER_TOP) }
+/// Software page-table walk: physical address of user virtual address `va` in `root`, only for a 4 KiB leaf that is
+/// user-accessible and readable.  Kernel gigapages (no U bit) and unmapped addresses give None.
+fn translate_user(root: usize, va: usize) -> Option<usize> {
+    if va < USER_LO || va >= 0x8000_0000 { return None; }
+    let mut table = root as *const u64;
+    for level in [2usize, 1, 0] {
+        let e = unsafe { table.add((va >> (12 + 9 * level)) & 511).read() };
+        if e & V == 0 { return None; }
+        if e & (R | W | X) != 0 {
+            if level != 0 || e & U == 0 || e & R == 0 { return None; }
+            return Some((((e >> 10) << 12) as usize) | (va & 0xfff));
+        }
+        table = (((e >> 10) << 12) as usize) as *const u64;
+    }
+    None
+}
+
+/// Writes `n` bytes of user memory at `p` to the console, translating page by page.  The kernel never dereferences a
+/// user virtual address directly (SUM stays clear).  False when any byte is not readable user memory.
+fn user_to_console(root: usize, p: usize, n: usize) -> bool {
+    if n > 4096 || p.checked_add(n).is_none() { return false; }
+    let (mut va, mut left) = (p, n);
+    while left > 0 {
+        let Some(pa) = translate_user(root, va) else { return false };
+        let k = left.min(4096 - (va & 0xfff));
+        let s = unsafe { core::slice::from_raw_parts(pa as *const u8, k) };
+        for &b in s { let _ = Uart.write_char(b as char); }
+        va += k; left -= k;
+    }
+    true
+}
 
 fn finish_process(f: &mut Frame) {
     // Resume in S-mode at user_done on the kernel stack, on the kernel page table, with interrupts off.
@@ -235,12 +268,8 @@ extern "C" fn trap_handler(f: &mut Frame) {
                 64 => {
                     let (fd, p, n) = (f.x[10], f.x[11], f.x[12]);
                     if fd != 1 && fd != 2 { f.x[10] = (-9isize) as usize; }          // EBADF
-                    else if !user_range_ok(p, n) { f.x[10] = (-14isize) as usize; }   // EFAULT
-                    else {
-                        let s = unsafe { core::slice::from_raw_parts(p as *const u8, n) };
-                        for &b in s { let _ = Uart.write_char(b as char); }
-                        f.x[10] = n;
-                    }
+                    else if !user_to_console(CUR_ROOT.load(Ordering::SeqCst), p, n) { f.x[10] = (-14isize) as usize; }   // EFAULT
+                    else { f.x[10] = n; }
                 }
                 93 => { EXIT_CODE.store(f.x[10], Ordering::SeqCst); KILLED.store(0, Ordering::SeqCst); finish_process(f); }
                 172 => f.x[10] = CUR_PID.load(Ordering::SeqCst),
@@ -264,7 +293,7 @@ static RAM_LIMIT: AtomicUsize = AtomicUsize::new(0x8f00_0000); // replaced from 
 static NEXT_FRAME: AtomicUsize = AtomicUsize::new(0);
 static FRAMES: AtomicUsize = AtomicUsize::new(0);      // frames currently in use
 static FREE_HEAD: AtomicUsize = AtomicUsize::new(0);   // intrusive free list: first word of a free frame = next
-const MAX_TRACK: usize = 16;
+const MAX_TRACK: usize = 1100;
 static mut TRACK: [usize; MAX_TRACK] = [0; MAX_TRACK];
 static TRACK_N: AtomicUsize = AtomicUsize::new(0);
 static TRACKING: AtomicUsize = AtomicUsize::new(0);
@@ -402,6 +431,12 @@ fn spawn(start: *const u8, end: *const u8) -> ! {
     map_page(root, USER_STACK, stack, R | W | U);
     let pid = CUR_PID.fetch_add(1, Ordering::SeqCst) + 1;
     let _ = writeln!(Uart, "spawn pid {} ({} bytes of code), frames in use {}", pid, len, FRAMES.load(Ordering::SeqCst));
+    enter_user(root, USER_CODE, USER_TOP)
+}
+
+/// Switches to the process page table and drops to U-mode at `entry` with stack pointer `usp`.
+fn enter_user(root: usize, entry: usize, usp: usize) -> ! {
+    CUR_ROOT.store(root, Ordering::SeqCst);
     let satp = (8usize << 60) | (root >> 12);
     let ktop = core::ptr::addr_of!(__stack_top) as usize;
     unsafe {
@@ -409,15 +444,165 @@ fn spawn(start: *const u8, end: *const u8) -> ! {
             "csrw sscratch, {ktop}",
             "csrw sepc, {entry}",
             "li t0, {clr}", "csrc sstatus, t0",
-            "li t0, {set}", "csrs sstatus, t0",
             "csrw satp, {satp}", "sfence.vma",
             "mv sp, {usp}",
             "sret",
-            ktop = in(reg) ktop, entry = in(reg) USER_CODE, satp = in(reg) satp, usp = in(reg) USER_TOP,
-            clr = const (SPP | SPIE | SIE), set = const SUM,
+            ktop = in(reg) ktop, entry = in(reg) entry, satp = in(reg) satp, usp = in(reg) usp,
+            clr = const (SPP | SPIE | SIE | SUM),
             options(noreturn)
         );
     }
+}
+
+// ---- ELF loader --------------------------------------------------------------------------------------------------
+static HELLO: &[u8] = include_bytes!("../user/target/riscv64gc-unknown-none-elf/release/hello");
+
+#[derive(Clone, Copy, Default)]
+struct Seg { vaddr: usize, off: usize, filesz: usize, memsz: usize, flags: u32 }
+const MAX_SEGS: usize = 8;
+struct Plan { entry: usize, n: usize, segs: [Seg; MAX_SEGS] }
+
+fn le(d: &[u8], o: usize, n: usize) -> Option<u64> {
+    let b = d.get(o..o.checked_add(n)?)?;
+    Some(b.iter().rev().fold(0u64, |a, &x| (a << 8) | x as u64))
+}
+
+/// Validates a static RISC-V ELF64 executable without allocating anything.  Every offset and size comes from the file,
+/// so every arithmetic step is checked.
+fn plan_elf(d: &[u8]) -> Result<Plan, &'static str> {
+    if d.len() < 64 { return Err("ELF header truncated"); }
+    if d[..4] != [0x7f, b'E', b'L', b'F'] { return Err("not an ELF file"); }
+    if d[4] != 2 { return Err("not a 64-bit ELF"); }
+    if d[5] != 1 { return Err("not little-endian"); }
+    if d[6] != 1 { return Err("bad ELF version"); }
+    if le(d, 16, 2) != Some(2) { return Err("not a static executable (ET_EXEC)"); }
+    if le(d, 18, 2) != Some(243) { return Err("not a RISC-V executable"); }
+    let entry = le(d, 24, 8).ok_or("ELF header truncated")?;
+    let phoff = le(d, 32, 8).ok_or("ELF header truncated")?;
+    if le(d, 54, 2) != Some(56) { return Err("unexpected program header size"); }
+    let phnum = le(d, 56, 2).ok_or("ELF header truncated")?;
+    if phnum == 0 || phnum > 16 { return Err("bad program header count"); }
+    let phend = phoff.checked_add(phnum * 56).ok_or("program headers outside the file")?;
+    if phend > d.len() as u64 { return Err("program headers outside the file"); }
+    let (phoff, entry) = (phoff as usize, entry as usize);
+    let mut plan = Plan { entry, n: 0, segs: [Seg::default(); MAX_SEGS] };
+    let mut pages = 0usize;
+    for i in 0..phnum as usize {
+        let h = phoff + 56 * i;
+        let (t, flags) = (le(d, h, 4).unwrap() as u32, le(d, h + 4, 4).unwrap() as u32);
+        match t {
+            1 => {
+                let (off, vaddr, filesz, memsz) = (le(d, h + 8, 8).unwrap(), le(d, h + 16, 8).unwrap(), le(d, h + 32, 8).unwrap(), le(d, h + 40, 8).unwrap());
+                if memsz == 0 { continue; }
+                if filesz > memsz { return Err("segment file size exceeds its memory size"); }
+                if memsz > (4 << 20) { return Err("segment larger than 4 MiB"); }
+                if flags & 2 != 0 && flags & 1 != 0 { return Err("segment is both writable and executable"); }
+                let end = vaddr.checked_add(memsz).ok_or("segment address overflow")?;
+                if vaddr < USER_LO as u64 || end > USER_IMAGE_END as u64 { return Err("segment outside user address space"); }
+                let fend = off.checked_add(filesz).ok_or("segment file range overflow")?;
+                if fend > d.len() as u64 { return Err("segment data outside the file"); }
+                if plan.n == MAX_SEGS { return Err("too many loadable segments"); }
+                let (v, m) = (vaddr as usize, memsz as usize);
+                let (p0, p1) = (v >> 12, (v + m + 0xfff) >> 12);
+                for s in &plan.segs[..plan.n] { let (q0, q1) = (s.vaddr >> 12, (s.vaddr + s.memsz + 0xfff) >> 12); if p0 < q1 && q0 < p1 { return Err("two segments share a page"); } }
+                pages += p1 - p0;
+                if pages > 1024 { return Err("image larger than 4 MiB"); }
+                plan.segs[plan.n] = Seg { vaddr: v, off: off as usize, filesz: filesz as usize, memsz: m, flags };
+                plan.n += 1;
+            }
+            2 | 3 => return Err("dynamic linking is not supported"),
+            7 => return Err("thread-local storage is not supported"),
+            0x6474e551 => { if flags & 1 != 0 { return Err("executable stack requested"); } }
+            _ => {}
+        }
+    }
+    if plan.n == 0 { return Err("no loadable segments"); }
+    if !plan.segs[..plan.n].iter().any(|s| s.flags & 1 != 0 && entry >= s.vaddr && entry - s.vaddr < s.filesz) { return Err("entry point is not in an executable segment"); }
+    Ok(plan)
+}
+
+/// Loads a validated image into a fresh address space: (root table, entry, initial stack pointer).
+fn load_elf(d: &[u8]) -> Result<(usize, usize, usize), &'static str> {
+    let plan = plan_elf(d)?;
+    TRACK_N.store(0, Ordering::SeqCst);
+    TRACKING.store(1, Ordering::SeqCst);
+    let root = alloc_frame();
+    unsafe {
+        let k = &raw const ROOT;
+        (root as *mut u64).write((*k).0[0]);
+        (root as *mut u64).add(2).write((*k).0[2]);
+    }
+    for s in &plan.segs[..plan.n] {
+        let fl = R | U | if s.flags & 2 != 0 { W } else { 0 } | if s.flags & 1 != 0 { X } else { 0 };
+        for page in (s.vaddr >> 12)..((s.vaddr + s.memsz + 0xfff) >> 12) {
+            let frame = alloc_frame(); // zero-filled: covers .bss and the unused tail of a page
+            let pva = page << 12;
+            let (lo, hi) = (pva.max(s.vaddr), (pva + 4096).min(s.vaddr + s.filesz));
+            if lo < hi { unsafe { core::ptr::copy_nonoverlapping(d.as_ptr().add(s.off + (lo - s.vaddr)), (frame + (lo - pva)) as *mut u8, hi - lo) }; }
+            map_page(root, pva, frame, fl);
+        }
+    }
+    // Two stack pages with a System V style start: argc, argv[0], NULL, envp NULL, auxv (AT_PAGESZ, AT_NULL).
+    let (s0, s1) = (alloc_frame(), alloc_frame());
+    map_page(root, ESTACK_TOP - 8192, s0, R | W | U);
+    map_page(root, ESTACK_TOP - 4096, s1, R | W | U);
+    let name = b"/hello\0";
+    let name_va = ESTACK_TOP - 16;
+    let sp = ESTACK_TOP - 128;
+    let words: [usize; 8] = [1, name_va, 0, 0, 6, 4096, 0, 0];
+    unsafe {
+        core::ptr::copy_nonoverlapping(name.as_ptr(), (s1 + (name_va & 0xfff)) as *mut u8, name.len());
+        for (i, w) in words.iter().enumerate() { ((s1 + (sp & 0xfff) + 8 * i) as *mut usize).write(*w); }
+    }
+    Ok((root, plan.entry, sp))
+}
+
+fn spawn_elf(d: &[u8]) -> ! {
+    match load_elf(d) {
+        Ok((root, entry, sp)) => {
+            let pid = CUR_PID.fetch_add(1, Ordering::SeqCst) + 1;
+            let _ = writeln!(Uart, "spawn pid {} from ELF ({} bytes, entry {:#x}), frames in use {}", pid, d.len(), entry, FRAMES.load(Ordering::SeqCst));
+            enter_user(root, entry, sp)
+        }
+        Err(m) => { let _ = writeln!(Uart, "ELF load failed: {}", m); poweroff() }
+    }
+}
+
+static mut EBUF: [u8; 32768] = [0; 32768];
+fn put(b: &mut [u8], o: usize, n: usize, v: u64) { for i in 0..n { b[o + i] = (v >> (8 * i)) as u8; } }
+
+/// Feeds deliberately damaged copies of the test ELF to the validator; every one must be rejected, the original accepted.
+fn elf_selftest() -> bool {
+    let mut u = Uart;
+    if HELLO.len() > 32768 { let _ = writeln!(u, "ELF selftest: test image too large"); return false; }
+    let good = match plan_elf(HELLO) { Ok(p) => p, Err(m) => { let _ = writeln!(u, "ELF selftest: the good image was rejected: {}", m); return false; } };
+    let ph = le(HELLO, 32, 8).unwrap() as usize;
+    let np = le(HELLO, 56, 2).unwrap() as usize;
+    let find = |pred: &dyn Fn(u32, u32) -> bool| (0..np).find(|&i| pred(le(HELLO, ph + 56 * i, 4).unwrap() as u32, le(HELLO, ph + 56 * i + 4, 4).unwrap() as u32)).map(|i| ph + 56 * i);
+    let text = find(&|t, f| t == 1 && f & 1 != 0).unwrap();
+    let data = find(&|t, f| t == 1 && f & 2 != 0).unwrap();
+    let other = find(&|t, _| t != 1);
+    let len = HELLO.len();
+    let mut cases: [(&str, &dyn Fn(&mut [u8]) -> usize); 22] = [
+        ("truncated header", &|_| 63), ("bad magic", &|b| { b[0] = 0; len }), ("32-bit class", &|b| { b[4] = 1; len }), ("big-endian", &|b| { b[5] = 2; len }),
+        ("x86-64 machine", &|b| { put(b, 18, 2, 62); len }), ("shared object type", &|b| { put(b, 16, 2, 3); len }), ("bad phentsize", &|b| { put(b, 54, 2, 32); len }),
+        ("zero phnum", &|b| { put(b, 56, 2, 0); len }), ("phnum 200", &|b| { put(b, 56, 2, 200); len }), ("phoff past the end", &|b| { put(b, 32, 8, len as u64 + 1); len }),
+        ("phoff overflow", &|b| { put(b, 32, 8, u64::MAX); len }), ("segment in kernel space", &|b| { put(b, text + 16, 8, 0x8000_0000); len }),
+        ("segment below user space", &|b| { put(b, text + 16, 8, 0x1000); len }), ("writable + executable", &|b| { put(b, text + 4, 4, 7); len }),
+        ("filesz > memsz", &|b| { let m = le(b, text + 40, 8).unwrap(); put(b, text + 32, 8, m + 1); len }), ("file offset past the end", &|b| { put(b, text + 8, 8, len as u64); len }),
+        ("memsz 1 TiB", &|b| { put(b, data + 40, 8, 1 << 40); len }), ("overlapping segments", &|b| { let v = le(b, text + 16, 8).unwrap(); put(b, data + 16, 8, v); len }),
+        ("entry outside segments", &|b| { put(b, 24, 8, 0x6000_0000); len }), ("address overflow", &|b| { put(b, data + 16, 8, u64::MAX - 10); put(b, data + 40, 8, 100); len }),
+        ("PT_INTERP", &|b| { if let Some(o) = other { put(b, o, 4, 3); } else { put(b, 0, 1, 0); } len }), ("executable stack", &|b| { if let Some(o) = other { put(b, o + 4, 4, 7); } else { put(b, 0, 1, 0); } len }),
+    ];
+    let mut rejected = 0;
+    for (name, f) in cases.iter_mut() {
+        let buf = unsafe { &mut *(&raw mut EBUF) };
+        buf[..len].copy_from_slice(HELLO);
+        let n = f(&mut buf[..len]);
+        match plan_elf(&buf[..n]) { Err(m) => { rejected += 1; let _ = writeln!(u, "  rejected {:<26} {}", name, m); } Ok(_) => { let _ = writeln!(u, "  ACCEPTED {}", name); } }
+    }
+    let _ = writeln!(u, "ELF loader: {} of {} damaged images rejected; the good image has {} segments, entry {:#x}", rejected, cases.len(), good.n, good.entry);
+    rejected == cases.len() && good.n == 3 && FRAMES.load(Ordering::SeqCst) == 0
 }
 
 extern "C" fn user_done() -> ! {
@@ -432,9 +617,14 @@ extern "C" fn user_done() -> ! {
             let _ = writeln!(u, "pid {} exited with code {} (want 42)", pid, c);
             k == 0 && c == 42
         }
-        _ => {
+        2 => {
             let _ = writeln!(u, "pid {} killed by scause {} stval {:#x} (want 13, 0x80200000)", pid, k.wrapping_sub(1), KILL_STVAL.load(Ordering::SeqCst));
             k == 14 && KILL_STVAL.load(Ordering::SeqCst) == 0x8020_0000
+        }
+        _ => {
+            let c = EXIT_CODE.load(Ordering::SeqCst);
+            let _ = writeln!(u, "pid {} (ELF) exited with code {} (want 168 = number of primes below 1000)", pid, c);
+            k == 0 && c == 168
         }
     };
     if ok { GOOD.fetch_add(1, Ordering::SeqCst); }
@@ -447,10 +637,11 @@ fn run_next() -> ! {
         match n {
             0 => spawn(&raw const user_prog1_start, &raw const user_prog1_end),
             1 => spawn(&raw const user_prog2_start, &raw const user_prog2_end),
+            2 | 3 => spawn_elf(HELLO),
             _ => {
-                let ok = GOOD.load(Ordering::SeqCst) == 2 && FRAMES.load(Ordering::SeqCst) == 0;
+                let ok = GOOD.load(Ordering::SeqCst) == 5 && FRAMES.load(Ordering::SeqCst) == 0;
                 let _ = writeln!(Uart, "frames in use at end: {} (want 0)", FRAMES.load(Ordering::SeqCst));
-                let _ = writeln!(Uart, "{}", if ok { "rv64: phase 3 OK" } else { "rv64: phase 3 FAILED" });
+                let _ = writeln!(Uart, "{}", if ok { "rv64: phase 5 OK" } else { "rv64: phase 5 FAILED" });
                 poweroff()
             }
         }
@@ -544,8 +735,9 @@ extern "C" fn rv64_main(hartid: usize, dtb: usize) -> ! {
         && LOADFAULTS.load(Ordering::SeqCst) == 1 && LAST_FAULT.load(Ordering::SeqCst) == 0x4000_0000;
     let _ = writeln!(u, "{}", if ok { "rv64: phase 2 OK" } else { "rv64: phase 2 FAILED" });
 
-    // Phase 3: processes.  Interrupts stay off from here on.
+    // Phases 3-5: processes and the ELF loader.  Interrupts stay off from here on.
     unsafe { asm!("csrc sstatus, {}", in(reg) SIE) };
+    if elf_selftest() { GOOD.fetch_add(1, Ordering::SeqCst); }
     run_next()
 }
 

@@ -1,0 +1,17 @@
+[package]
+name = "hello"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Static RV64 test program for the Pomelo rv64 ELF loader (Linux syscall numbers, no libc)"
+
+[[bin]]
+name = "hello"
+path = "src/main.rs"
+
+[workspace]
+[dependencies]
+
+[profile.release]
+panic = "abort"
+opt-level = 2
