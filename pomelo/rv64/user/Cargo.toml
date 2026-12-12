@@ -9,6 +9,10 @@ description = "Static RV64 test program for the Pomelo rv64 ELF loader (Linux sy
 name = "hello"
 path = "src/main.rs"
 
+[[bin]]
+name = "sysdemo"
+path = "src/sysdemo.rs"
+
 [workspace]
 [dependencies]
 
