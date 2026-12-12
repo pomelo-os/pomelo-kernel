@@ -11,7 +11,8 @@ path = "src/main.rs"
 test = false
 bench = false
 
-# No external dependencies on purpose: the whole trusted computing base is in this tree.
+# External crates are limited to the TCP/IP stack and its dependencies (smoltcp and friends, vendored under vendor/);
+# see THIRD-PARTY.md. Everything else in the trusted computing base is in this tree.
 [dependencies]
 pomelofs = { path = "../pomelofs" }
 lvm2 = { path = "../lvm2" }
