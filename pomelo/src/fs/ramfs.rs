@@ -1429,6 +1429,64 @@ fn walk(base: &str, path: &str, follow_last: bool) -> Result<Vec<(String, Arc<In
 }
 
 fn walk_in(base: &str, path: &str, follow_last: bool, jail: Option<&str>) -> Result<Vec<(String, Arc<Inode>)>, Errno> {
+    walk_in_x(base, path, follow_last, jail, false)
+}
+
+/// `lookup` for the lock-free `stat` path (syscall/fast.rs): the same walk, but a name served by FUSE (which can wait for a server)
+/// makes it fail with `EAGAIN`, and the caller then runs the normal path.  A chroot()ed caller is not handled here either.  `None` = use
+/// the normal path (any error, so the normal path reports the errno).
+pub fn lookup_nowait(base: &str, path: &str, follow: bool) -> Option<Arc<Inode>> {
+    if crate::task::current_root().is_some() {
+        return None;
+    }
+    let stack = walk_in_x(base, path, follow, None, true).ok()?;
+    Some(stack.last().map(|(_, i)| i.clone()).unwrap_or_else(root))
+}
+
+/// Allocation-free variant of [`lookup_nowait`] for the commonest case (docs/lock-scaling/X86-BKL.md, section 12): every name is
+/// borrowed from `base`/`path`, no `Vec`/`String` is built, and the caller's credentials are checked in place (no `Cred` clone).
+/// Declines (`None`) for anything but plain directories and files: a symbolic link, `..`, a FUSE name, a failed permission check or
+/// a missing name all return `None`, and the caller then runs the general walk, which produces the result or the errno.
+pub fn lookup_quick(base: &str, path: &str, follow: bool, proc: &crate::task::Process) -> Option<Arc<Inode>> {
+    let _ = follow; // a symbolic link at any position is declined, so `follow` cannot matter
+    let mut cur = root();
+    let mut last_was_dir_name = false;
+    let parts = (if path.starts_with('/') { "" } else { base }).split('/').chain(path.split('/'));
+    for name in parts {
+        match name {
+            "" | "." => continue,
+            ".." => return None,
+            _ => {}
+        }
+        if name.len() > NAME_MAX || !cur.is_dir() {
+            return None;
+        }
+        {
+            let c = proc.cred.lock();
+            if !allowed(&cur, c.euid, |g| c.in_group(g), MAY_EXEC) {
+                return None;
+            }
+        }
+        let child = cur.entries().ok()?.lock().get(name).cloned()?;
+        if child.disk.as_ref().is_some_and(|l| l.fs.as_fuse().is_some()) || cur.disk.as_ref().is_some_and(|l| l.fs.as_fuse().is_some()) {
+            return None;
+        }
+        let mounted = child.mounted.lock().clone();
+        let child = mounted.unwrap_or(child);
+        if matches!(child.kind, Kind::Symlink(_)) {
+            return None;
+        }
+        cur = child;
+        last_was_dir_name = true;
+    }
+    let _ = last_was_dir_name;
+    if path.ends_with('/') && !cur.is_dir() {
+        return None;
+    }
+    Some(cur)
+}
+
+fn walk_in_x(base: &str, path: &str, follow_last: bool, jail: Option<&str>, nofuse: bool) -> Result<Vec<(String, Arc<Inode>)>, Errno> {
     if path.is_empty() {
         return Err(ENOENT);
     }
@@ -1479,6 +1537,9 @@ fn walk_in(base: &str, path: &str, follow_last: bool, jail: Option<&str>) -> Res
             permission(&dir, MAY_EXEC)?; // search permission on every directory along the way
         }
         let cached = dir.entries()?.lock().get(&name).cloned();
+        if nofuse && (dir.disk.as_ref().is_some_and(|l| l.fs.as_fuse().is_some()) || cached.as_ref().is_some_and(|c| c.disk.as_ref().is_some_and(|l| l.fs.as_fuse().is_some()))) {
+            return Err(EAGAIN);
+        }
         // A file system served by FUSE looks names up (and revalidates cached ones) at the server, without any lock held.
         let mut child = match dir.disk.as_ref().and_then(|l| l.fs.as_fuse()) {
             Some(f) => f.lookup(&dir, &name, cached)?,

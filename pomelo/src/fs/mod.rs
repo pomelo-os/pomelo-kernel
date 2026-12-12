@@ -250,6 +250,30 @@ pub fn stat_path(base: &str, path: &str, follow: bool) -> Result<[u8; 144], Errn
     }
 }
 
+/// `stat`/`lstat` for the lock-free path (syscall/fast.rs): only a path that provably does not lead into /proc or /sys, whose walk
+/// needs no FUSE server, in a process that is not chroot()ed.  Anything else (including every error) is `None`: the normal
+/// `stat_path` then runs under the big lock and gives the same answer or the errno.
+pub fn stat_path_nowait(base: &str, path: &str, follow: bool, proc: &crate::task::Process) -> Option<[u8; 144]> {
+    if path.is_empty() {
+        return None;
+    }
+    let from_root = base == "/" && (path.starts_with("sys") || path.starts_with("proc"));
+    if path.starts_with("/proc") || base.starts_with("/proc") || path.starts_with("/sys") || base.starts_with("/sys") || path.contains("..") || from_root {
+        return None;
+    }
+    if crate::task::current_root().is_some() {
+        return None;
+    }
+    let inode = match ramfs::lookup_quick(base, path, follow, proc) {
+        Some(i) => i,
+        None => ramfs::lookup_nowait(base, path, follow)?,
+    };
+    if inode.disk.as_ref().is_some_and(|l| l.fs.as_fuse().is_some()) {
+        return None;
+    }
+    Some(stat_inode(&inode))
+}
+
 /// A symbolic link in the root file system whose target lies in /proc or /sys (e.g. /etc/resolv.conf -> /proc/net/resolv.conf).
 /// The ramfs walk cannot follow it (those trees are not in the ramfs), so a lookup that failed with ENOENT retries with the target.
 fn ramfs_proc_link(base: &str, path: &str) -> Option<String> {
