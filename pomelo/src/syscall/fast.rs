@@ -27,7 +27,7 @@ pub static DISABLED: core::sync::atomic::AtomicBool = core::sync::atomic::Atomic
 /// `fastoff=MASK` (decimal) turns single fast paths off, for bisecting: bit i = the i-th entry of `LIST`, bit 63 = the
 /// page-fault path.
 pub static OFF: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-const LIST: [u64; 40] = [0, 1, 24, 39, 96, 102, 104, 107, 108, 110, 111, 186, 201, 202, 228, 5, 8, 17, 18, 3, 63, 229, 97, 118, 120, 121, 124, 218, 95, 273, 309, 318, 99, 115, 100, 98, 79, 4, 6, 262];
+const LIST: [u64; 42] = [0, 1, 24, 39, 96, 102, 104, 107, 108, 110, 111, 186, 201, 202, 228, 5, 8, 17, 18, 3, 63, 229, 97, 118, 120, 121, 124, 218, 95, 273, 309, 318, 99, 115, 100, 98, 79, 4, 6, 262, 2, 257];
 
 fn off(nr: u64) -> bool {
     LIST.iter().position(|&n| n == nr).is_some_and(|i| OFF.load(Ordering::Relaxed) & (1 << i) != 0)
@@ -36,7 +36,7 @@ fn off(nr: u64) -> bool {
 /// Does system call `nr` have a lock-free implementation?
 pub const fn bkl_free(nr: u64) -> bool {
     matches!(nr, 0 | 1 | 3 | 5 | 8 | 17 | 18 | 39 | 96 | 102 | 104 | 107 | 108 | 110 | 111 | 24 | 186 | 201 | 202 | 228
-            | 63 | 229 | 97 | 118 | 120 | 121 | 124 | 218 | 95 | 273 | 309 | 318 | 99 | 115 | 100 | 98 | 79 | 4 | 6 | 262)
+            | 63 | 229 | 97 | 118 | 120 | 121 | 124 | 218 | 95 | 273 | 309 | 318 | 99 | 115 | 100 | 98 | 79 | 4 | 6 | 262 | 2 | 257)
 }
 
 /// Try to run the system call in `tf.rax` without the big lock.  True = done (the frame is ready to return to user
@@ -135,6 +135,9 @@ fn run(me: &Arc<Thread>, tf: &TrapFrame) -> Option<u64> {
             ts[8..].copy_from_slice(&(ns % 1_000_000_000).to_le_bytes());
             user_out(me, a1, &ts).then_some(0)
         }
+        // open / openat of a regular file of the in-memory tree for reading (docs/lock-scaling/X86-BKL.md, section 12).
+        2 => open_ro(me, u64::MAX, a0, a1),
+        257 => open_ro(me, a0, a1, a2),
         // stat / lstat / newfstatat on a path of the in-memory tree (docs/lock-scaling/X86-BKL.md, section 12).
         4 => stat_path(me, u64::MAX, a0, a1, true),
         6 => stat_path(me, u64::MAX, a0, a1, false),
@@ -319,6 +322,39 @@ fn run(me: &Arc<Thread>, tf: &TrapFrame) -> Option<u64> {
         5 => fstat(me, a0, a1),
         3 => close(me, a0),
         _ => None,
+    }
+}
+
+/// `open`/`openat(O_RDONLY[|O_CLOEXEC])` of a plain in-memory regular file; everything else (other flags, other kinds of file, errors,
+/// a full descriptor table) is declined before anything has changed, and the normal path runs.
+fn open_ro(me: &Thread, dirfd: u64, path: u64, flags: u64) -> Option<u64> {
+    let flags = u32::try_from(flags).ok()?;
+    let room = (4096 - (path & 4095)) as usize;
+    let mut buf = [0u8; 256];
+    let n = room.min(buf.len());
+    if !me.proc.mm.read().as_ref().is_some_and(|mm| mm.copy_in_present(path, &mut buf[..n])) {
+        return None;
+    }
+    let len = buf[..n].iter().position(|&b| b == 0)?;
+    let p = core::str::from_utf8(&buf[..len]).ok()?;
+    let f = if p.starts_with('/') {
+        crate::fs::open_nowait("/", p, flags, &me.proc)?
+    } else if dirfd == u64::MAX || dirfd as i32 == -100 {
+        let base = me.proc.cwd.lock().clone();
+        crate::fs::open_nowait(&base, p, flags, &me.proc)?
+    } else {
+        return None;
+    };
+    let installed = me.proc.files.lock().install(f.clone(), flags & crate::fs::O_CLOEXEC != 0, 0);
+    match installed {
+        Ok(fd) => {
+            drop(f); // the descriptor holds the other reference
+            Some(fd)
+        }
+        Err(_) => {
+            release(f);
+            None
+        }
     }
 }
 

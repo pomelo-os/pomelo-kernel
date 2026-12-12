@@ -264,7 +264,7 @@ pub fn stat_path_nowait(base: &str, path: &str, follow: bool, proc: &crate::task
     if crate::task::current_root().is_some() {
         return None;
     }
-    let inode = match ramfs::lookup_quick(base, path, follow, proc) {
+    let inode = match ramfs::lookup_quick(base, path, follow, proc, None) {
         Some(i) => i,
         None => ramfs::lookup_nowait(base, path, follow)?,
     };
@@ -272,6 +272,31 @@ pub fn stat_path_nowait(base: &str, path: &str, follow: bool, proc: &crate::task
         return None;
     }
     Some(stat_inode(&inode))
+}
+
+/// `open(O_RDONLY)` of a regular file of the in-memory tree for the lock-free path (syscall/fast.rs).  Same refusals as
+/// [`stat_path_nowait`], plus: anything but a plain regular file without a disk backing and seals, a file of 32 MiB or more (the
+/// prefetch hook looks at those), and no read permission.  The returned file is exactly what `File::open` would have made.
+pub fn open_nowait(base: &str, path: &str, flags: u32, proc: &crate::task::Process) -> Option<Arc<File>> {
+    if path.is_empty() || flags & !O_CLOEXEC != 0 {
+        return None;
+    }
+    let from_root = base == "/" && (path.starts_with("sys") || path.starts_with("proc"));
+    if path.starts_with("/proc") || base.starts_with("/proc") || path.starts_with("/sys") || base.starts_with("/sys") || path.contains("..") || from_root {
+        return None;
+    }
+    if crate::task::current_root().is_some() {
+        return None;
+    }
+    let mut full = String::with_capacity(base.len() + path.len() + 2);
+    let inode = ramfs::lookup_quick(base, path, true, proc, Some(&mut full))?;
+    if !matches!(inode.kind, Kind::File(_)) || inode.disk.is_some() || inode.seals.load(Ordering::Relaxed) != 0 || inode.size() >= (32 << 20) {
+        return None;
+    }
+    if !ramfs::may_read_quick(&inode, proc) {
+        return None;
+    }
+    Some(File::new(Node::Inode(inode), flags, full))
 }
 
 /// A symbolic link in the root file system whose target lies in /proc or /sys (e.g. /etc/resolv.conf -> /proc/net/resolv.conf).

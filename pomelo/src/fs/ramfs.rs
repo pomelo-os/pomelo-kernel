@@ -1443,11 +1443,17 @@ pub fn lookup_nowait(base: &str, path: &str, follow: bool) -> Option<Arc<Inode>>
     Some(stack.last().map(|(_, i)| i.clone()).unwrap_or_else(root))
 }
 
+/// `may_read` for the lock-free open: may the caller read `inode`?
+pub fn may_read_quick(inode: &Inode, proc: &crate::task::Process) -> bool {
+    let c = proc.cred.lock();
+    allowed(inode, c.euid, |g| c.in_group(g), MAY_READ)
+}
+
 /// Allocation-free variant of [`lookup_nowait`] for the commonest case (docs/lock-scaling/X86-BKL.md, section 12): every name is
 /// borrowed from `base`/`path`, no `Vec`/`String` is built, and the caller's credentials are checked in place (no `Cred` clone).
 /// Declines (`None`) for anything but plain directories and files: a symbolic link, `..`, a FUSE name, a failed permission check or
 /// a missing name all return `None`, and the caller then runs the general walk, which produces the result or the errno.
-pub fn lookup_quick(base: &str, path: &str, follow: bool, proc: &crate::task::Process) -> Option<Arc<Inode>> {
+pub fn lookup_quick(base: &str, path: &str, follow: bool, proc: &crate::task::Process, mut path_out: Option<&mut String>) -> Option<Arc<Inode>> {
     let _ = follow; // a symbolic link at any position is declined, so `follow` cannot matter
     let mut cur = root();
     let mut last_was_dir_name = false;
@@ -1478,8 +1484,15 @@ pub fn lookup_quick(base: &str, path: &str, follow: bool, proc: &crate::task::Pr
         }
         cur = child;
         last_was_dir_name = true;
+        if let Some(out) = path_out.as_deref_mut() {
+            out.push('/');
+            out.push_str(name);
+        }
     }
     let _ = last_was_dir_name;
+    if let Some(out) = path_out.as_deref_mut() && out.is_empty() {
+        out.push('/');
+    }
     if path.ends_with('/') && !cur.is_dir() {
         return None;
     }
