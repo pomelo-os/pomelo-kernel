@@ -51,6 +51,45 @@ void w0(void) { worker_body(0); for (;;) sc(60, 0, 0, 0, 0); }
 void w1(void) { worker_body(1); for (;;) sc(60, 0, 0, 0, 0); }
 void w2(void) { worker_body(2); for (;;) sc(60, 0, 0, 0, 0); }
 void w3(void) { worker_body(3); for (;;) sc(60, 0, 0, 0, 0); }
+
+// widening mprotect without a TLB shoot-down: helpers read a read-only page (cache a read-only translation), main makes it writable, helpers must be able to write
+static volatile u64 w_region; static volatile int w_gen, w_ready, w_acks, w_bad, w_stop;
+static void helper_body(int id) {
+    int seen = 0;
+    while (!w_stop) {
+        while (w_gen == seen && !w_stop) sc(24, 0, 0, 0, 0);
+        if (w_stop) break;
+        volatile unsigned char *p = (volatile unsigned char *)w_region;
+        if (p[id] != 0) w_bad++;              // read: caches a read-only translation on this CPU
+        seen = w_gen; __sync_fetch_and_add(&w_ready, 1);
+        while (w_gen == seen && !w_stop) sc(24, 0, 0, 0, 0);   // main widens, then bumps the generation
+        if (w_stop) break;
+        p[id] = (unsigned char)(id + 1);      // write: the stale read-only entry takes a spurious fault, which must be repaired
+        seen = w_gen; __sync_fetch_and_add(&w_acks, 1);
+    }
+    __sync_fetch_and_add(&done, 1);
+}
+void h1(void) { helper_body(1); for (;;) sc(60, 0, 0, 0, 0); }
+void h2(void) { helper_body(2); for (;;) sc(60, 0, 0, 0, 0); }
+void h3(void) { helper_body(3); for (;;) sc(60, 0, 0, 0, 0); }
+static void widen_test(void) {
+    done = 0; spawn(stack[1] + 16384, h1); spawn(stack[2] + 16384, h2); spawn(stack[3] + 16384, h3);
+    int wbad = 0;
+    for (int it = 0; it < 300; it++) {
+        i64 r = MMAP(0, 4096, 1, 0x22);               // PROT_READ
+        if ((u64)r > (u64)-4096) { wbad++; continue; }
+        w_ready = 0; w_acks = 0; w_region = r; w_gen += 1;
+        while (w_ready < 3) sc(24, 0, 0, 0, 0);
+        if (sc(10, r, 4096, 3, 0) != 0) wbad++;      // widen: no IPI
+        w_gen += 1;
+        while (w_acks < 3) sc(24, 0, 0, 0, 0);
+        volatile unsigned char *p = (volatile unsigned char *)r;
+        if (p[1] != 2 || p[2] != 3 || p[3] != 4) wbad++;
+        if (sc(11, r, 4096, 0, 0) != 0) wbad++;
+    }
+    w_stop = 1; while (done < 3) sc(24, 0, 0, 0, 0);
+    out("widen test bad "); num(wbad + w_bad); out("\n"); if (wbad + w_bad) fail("widening mprotect");
+}
 void _start_c(void) {
     sc(293, (i64)pfd, 0x800, 0, 0);
     i64 a = MMAP(0, 8192, 3, 0x22); base = a; res("anon rw", a); res("anon rw again", MMAP(0, 4096, 3, 0x22)); res("noreserve stack", MMAP(0, 4096, 3, 0x22 | 0x4000 | 0x20000));
@@ -86,6 +125,7 @@ void _start_c(void) {
       while (done < 4) sc(24, 0, 0, 0, 0);
       out("stress forks "); out(forks >= 1 ? "some" : "none"); out(" fork-bad "); num(fbad); out(" worker-bad "); num(bad); out("\n");
       if (fbad) fail("fork saw a wrong canary"); if (bad) fail("worker mismatch"); if (!forks) fail("no forks"); }
+    widen_test();
     out(fails ? "MMFTEST FAILED\n" : "MMFTEST OK\n");
     sc(231, fails != 0, 0, 0, 0);
 }

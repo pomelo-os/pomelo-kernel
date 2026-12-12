@@ -339,6 +339,26 @@ fn run(me: &Arc<Thread>, tf: &TrapFrame) -> Option<u64> {
 // Only private anonymous memory is handled here (file, device and shared mappings keep per-inode state and go the normal way); every
 // refusal happens before anything has changed, so the normal path can redo the call.
 
+/// Run `f` with the address space locked exclusively.  With `--features bklprof` the wait and hold cycles are accounted to row 700 + `key`.
+/// `f` may hand back work for after the lock (the TLB shoot-down of an unmap or protection change: it must not run under the lock,
+/// where it would stall every other thread of the process for the length of the inter-processor interrupts).
+fn with_mm<R>(me: &Thread, key: usize, f: impl FnOnce(&mut crate::mm::vm::AddressSpace, &mut crate::mm::vm::Deferred) -> Option<R>) -> Option<R> {
+    #[cfg(feature = "bklprof")]
+    let t0 = crate::arch::cpu::rdtsc();
+    let mut guard = me.proc.mm.lock();
+    #[cfg(feature = "bklprof")]
+    let t1 = crate::arch::cpu::rdtsc();
+    let mut after = crate::mm::vm::Deferred::new();
+    let r = guard.as_mut().and_then(|mm| f(mm, &mut after));
+    drop(guard);
+    #[cfg(feature = "bklprof")]
+    crate::bklprof::account(700 + key, t1 - t0, crate::arch::cpu::rdtsc() - t1);
+    #[cfg(not(feature = "bklprof"))]
+    let _ = key;
+    after.run();
+    r
+}
+
 /// `mmap(NULL or hint, len, prot, MAP_PRIVATE|MAP_ANONYMOUS[|MAP_NORESERVE|MAP_STACK])`, kernel-chosen address.
 fn mmap_anon(me: &Thread, _hint: u64, len: u64, prot: u64, flags: u64) -> Option<u64> {
     const PRIVATE: u64 = 0x02;
@@ -350,16 +370,16 @@ fn mmap_anon(me: &Thread, _hint: u64, len: u64, prot: u64, flags: u64) -> Option
     let len = crate::mm::paging::page_up(len)?;
     let prot = crate::mm::vm::Prot::from_linux_wx(prot).ok()?;
     let p = &me.proc;
-    let mut guard = p.mm.lock();
-    let mm = guard.as_mut()?;
-    if mm.lock_future() {
-        return None;
-    }
-    let start = mm.find_free(len)?;
-    if !super::vm_limit_ok(p, mm, len, prot.write()) {
-        return None;
-    }
-    mm.map(start, len, prot, crate::mm::vm::Backing::Anon).ok()
+    with_mm(me, 9, |mm, _| {
+        if mm.lock_future() {
+            return None;
+        }
+        let start = mm.find_free(len)?;
+        if !super::vm_limit_ok(p, mm, len, prot.write()) {
+            return None;
+        }
+        mm.map(start, len, prot, crate::mm::vm::Backing::Anon).ok()
+    })
 }
 
 /// `[addr, addr+len)` rounded like the normal path: the start must be page aligned, the length is rounded up.
@@ -373,23 +393,25 @@ fn page_range(addr: u64, len: u64) -> Option<(u64, u64)> {
 
 fn munmap_anon(me: &Thread, addr: u64, len: u64) -> Option<u64> {
     let (start, end) = page_range(addr, len)?;
-    let mut guard = me.proc.mm.lock();
-    let mm = guard.as_mut()?;
-    if !mm.range_is_anon_or_free(start, end) {
-        return None;
-    }
-    mm.unmap(addr, len).ok().map(|_| 0)
+    with_mm(me, 11, |mm, after| {
+        if !mm.range_is_anon_or_free(start, end) {
+            return None;
+        }
+        mm.unmap_deferred(addr, len, after).ok()?;
+        Some(0)
+    })
 }
 
 fn mprotect_anon(me: &Thread, addr: u64, len: u64, prot: u64) -> Option<u64> {
     let (start, end) = page_range(addr, len)?;
     let prot = crate::mm::vm::Prot::from_linux_wx(prot).ok()?;
-    let mut guard = me.proc.mm.lock();
-    let mm = guard.as_mut()?;
-    if !mm.range_is_anon(start, end) {
-        return None;
-    }
-    mm.protect(addr, len, prot).ok().map(|_| 0)
+    with_mm(me, 10, |mm, after| {
+        if !mm.range_is_anon(start, end) {
+            return None;
+        }
+        mm.protect_deferred(addr, len, prot, after).ok()?;
+        Some(0)
+    })
 }
 
 /// `madvise(MADV_DONTNEED / MADV_FREE)` on a mapped anonymous range.
@@ -398,24 +420,25 @@ fn madvise_anon(me: &Thread, addr: u64, len: u64, advice: u64) -> Option<u64> {
         return None;
     }
     let (start, end) = page_range(addr, len)?;
-    let mut guard = me.proc.mm.lock();
-    let mm = guard.as_mut()?;
-    if !mm.range_is_anon(start, end) {
-        return None;
-    }
-    mm.discard(addr, end - addr).ok().map(|_| 0)
+    with_mm(me, 28, |mm, after| {
+        if !mm.range_is_anon(start, end) {
+            return None;
+        }
+        mm.discard_deferred(addr, end - addr, after).ok()?;
+        Some(0)
+    })
 }
 
 fn brk(me: &Thread, new: u64) -> Option<u64> {
     let p = &me.proc;
-    let mut guard = p.mm.lock();
-    let mm = guard.as_mut()?;
-    let cur = mm.set_brk(0);
-    if new > cur && cur != 0 && !super::vm_limit_ok(p, mm, new - cur, true) {
-        Some(cur)
-    } else {
-        Some(mm.set_brk(new))
-    }
+    with_mm(me, 12, |mm, _| {
+        let cur = mm.set_brk(0);
+        if new > cur && cur != 0 && !super::vm_limit_ok(p, mm, new - cur, true) {
+            Some(cur)
+        } else {
+            Some(mm.set_brk(new))
+        }
+    })
 }
 
 /// `open`/`openat(O_RDONLY[|O_CLOEXEC])` of a plain in-memory regular file; everything else (other flags, other kinds of file, errors,

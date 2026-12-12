@@ -61,6 +61,20 @@ fn key_of(what: u64) -> usize {
     if what >> 16 == 0 && what >= 0x1000 { 512 + ((what - 0x1000) as usize).min(255) } else { ((what & 0xffff) as usize).min(511) }
 }
 
+/// Account a section that is not under the big lock (the address-space lock of the lock-free memory calls): `wait` = cycles until the
+/// lock was held, `hold` = cycles it was held.  Atomic adds: several CPUs may report the same key.
+pub fn account(key: usize, wait: u64, hold: u64) {
+    STAT[key][CALLS].fetch_add(1, Relaxed);
+    STAT[key][WAIT].fetch_add(wait, Relaxed);
+    STAT[key][HOLD].fetch_add(hold, Relaxed);
+    if hold > STAT[key][HOLD_MAX].load(Relaxed) {
+        STAT[key][HOLD_MAX].store(hold, Relaxed);
+    }
+    if wait > STAT[key][WAIT_MAX].load(Relaxed) {
+        STAT[key][WAIT_MAX].store(wait, Relaxed);
+    }
+}
+
 /// Announce what this CPU is about to take the lock for.
 #[inline]
 pub fn pend(key: usize) {

@@ -250,6 +250,63 @@ fn copy_frame(dst: u64, src: u64) {
     }
 }
 
+const ZAP_BATCH: usize = 512;
+
+/// Page-table entries that were cleared but whose translations may still be cached and whose frames are still held.  `finish`
+/// flushes the TLBs of the CPUs running the address space, then releases the frames (in that order).
+pub struct Zapped {
+    root: u64,
+    ptes: [u64; ZAP_BATCH],
+    n: usize,
+    lo: u64,
+    hi: u64,
+}
+
+impl Zapped {
+    fn finish_batch(&mut self) {
+        if self.n > 0 {
+            crate::mm::tlb::flush_user(self.root, self.lo, self.hi);
+            for &pte in &self.ptes[..self.n] {
+                release(pte);
+            }
+        }
+        self.n = 0;
+        self.lo = u64::MAX;
+        self.hi = 0;
+    }
+
+    pub fn finish(mut self) {
+        self.finish_batch();
+    }
+}
+
+impl Drop for Zapped {
+    fn drop(&mut self) {
+        self.finish_batch(); // never leak frames, whatever the caller did
+    }
+}
+
+/// Work that is done after the address-space lock has been dropped: the shoot-down and frame release of an unmap or discard
+/// (`z`), and/or the flush of a protection change (`flush`).  Filled in place (the page-table entries live in a 4 KiB array: it is
+/// never moved), then `run` once the lock is gone.
+pub struct Deferred {
+    z: Zapped,
+    flush: Option<(u64, u64, u64)>,
+}
+
+impl Deferred {
+    pub fn new() -> Deferred {
+        Deferred { z: Zapped { root: 0, ptes: [0u64; ZAP_BATCH], n: 0, lo: u64::MAX, hi: 0 }, flush: None }
+    }
+
+    pub fn run(&mut self) {
+        if let Some((root, lo, hi)) = self.flush.take() {
+            crate::mm::tlb::flush_user(root, lo, hi);
+        }
+        self.z.finish_batch();
+    }
+}
+
 impl AddressSpace {
     pub fn new(mmap_base: u64) -> Result<Self, Errno> {
         let root = paging::new_user_root().ok_or(ENOMEM)?;
@@ -484,39 +541,33 @@ impl AddressSpace {
     /// change or is found by the shoot-down), and only then are the frames released.  The pending frames live in a
     /// local array: several CPUs may unmap different address spaces at the same time.
     fn zap(&mut self, start: u64, end: u64) {
-        const BATCH: usize = 512;
+        let mut d = Deferred::new();
+        self.zap_deferred(start, end, &mut d.z);
+        d.run();
+    }
+
+    /// Like [`zap`], but the last batch (up to 512 pages: the usual case for the memory calls) is left to the caller: the entries are
+    /// cleared here, under the address-space lock, and [`Zapped::finish`] does the shoot-down and releases the frames after the
+    /// lock has been dropped, so that the lock is not held for the inter-processor interrupts (docs/lock-scaling/X86-BKL.md, section 17).
+    fn zap_deferred(&mut self, start: u64, end: u64, z: &mut Zapped) {
         crate::virt::mm_notify(self.root, start, end);
         let root = self.root;
-        let mut ptes = [0u64; BATCH];
-        let mut n = 0usize;
-        let (mut lo, mut hi) = (u64::MAX, 0u64);
+        z.root = root;
         let mut freed = 0i64;
-        let mut flush = |ptes: &[u64], lo: u64, hi: u64| {
-            crate::mm::tlb::flush_user(root, lo, hi);
-            for &pte in ptes {
-                release(pte);
-                if pte & PTE_DEVICE == 0 {
-                    freed += 1;
-                }
-            }
-        };
         unsafe {
             paging::for_each_present(root, start, end, &mut |va, pte| {
-                ptes[n] = *pte;
-                n += 1;
+                z.ptes[z.n] = *pte;
+                z.n += 1;
                 *pte = 0;
-                lo = lo.min(va);
-                hi = hi.max(va + PAGE_SIZE);
-                if n == BATCH {
-                    flush(&ptes[..n], lo, hi);
-                    n = 0;
-                    lo = u64::MAX;
-                    hi = 0;
+                z.lo = z.lo.min(va);
+                z.hi = z.hi.max(va + PAGE_SIZE);
+                if *&z.ptes[z.n - 1] & PTE_DEVICE == 0 {
+                    freed += 1;
+                }
+                if z.n == ZAP_BATCH {
+                    z.finish_batch();
                 }
             });
-        }
-        if n > 0 {
-            flush(&ptes[..n], lo, hi);
         }
         if freed > 0 {
             // The peak can only be reached just before pages go away: record it here (see `rss_pages`).
@@ -545,7 +596,9 @@ impl AddressSpace {
         if self.vmas.len() >= MAX_VMAS {
             return Err(ENOMEM);
         }
-        self.unmap(start, end - start)?;
+        if !self.range_is_free(start, end) {
+            self.unmap(start, end - start)?;
+        }
         self.insert(start, end, prot, backing);
         self.vsize += end - start;
         self.vsize_peak = self.vsize_peak.max(self.vsize);
@@ -582,6 +635,14 @@ impl AddressSpace {
     }
 
     pub fn unmap(&mut self, start: u64, len: u64) -> Result<(), Errno> {
+        let mut d = Deferred::new();
+        self.unmap_deferred(start, len, &mut d)?;
+        d.run();
+        Ok(())
+    }
+
+    /// `unmap` whose shoot-down and frame release are left to the caller (`Deferred::run` after dropping the address-space lock).
+    pub fn unmap_deferred(&mut self, start: u64, len: u64, d: &mut Deferred) -> Result<(), Errno> {
         let (start, end) = Self::check_range(start, len)?;
         self.split(start);
         self.split(end);
@@ -590,11 +651,19 @@ impl AddressSpace {
                 self.vsize -= v.end - key;
             }
         }
-        self.zap(start, end);
+        self.zap_deferred(start, end, &mut d.z);
         Ok(())
     }
 
     pub fn protect(&mut self, start: u64, len: u64, prot: Prot) -> Result<(), Errno> {
+        let mut d = Deferred::new();
+        self.protect_deferred(start, len, prot, &mut d)?;
+        d.run();
+        Ok(())
+    }
+
+    /// `protect` whose final TLB shoot-down is left to the caller (`Deferred::run` after dropping the address-space lock).
+    pub fn protect_deferred(&mut self, start: u64, len: u64, prot: Prot, d: &mut Deferred) -> Result<(), Errno> {
         let (start, end) = Self::check_range(start, len)?;
         // The whole range must be mapped (and, for W+X, be anonymous memory of a process that opted in).
         let mut cursor = start;
@@ -613,19 +682,30 @@ impl AddressSpace {
         }
         let flags = prot.pte_flags();
         let root = self.root;
+        // Other CPUs only need to hear about it when a permission was taken away (present, user, write, or execute allowed -> not): a
+        // stale entry that is too strict just takes a spurious fault, which `arch::trap` repairs with `invlpg` (see
+        // `access_already_allowed`).  Widening, e.g. an allocator's `mprotect(PROT_READ|PROT_WRITE)` over reserved memory, costs no IPI.
+        let mut take_away = false;
         for (&vma_start, vma) in self.vmas.range(start..end) {
             let shared = vma.backing.shared();
             unsafe {
                 paging::for_each_present(root, vma_start, vma.end, &mut |va, pte| {
-                    let frame = *pte & PTE_ADDR;
+                    let old = *pte;
+                    let frame = old & PTE_ADDR;
                     // A private page whose frame is still shared stays read-only until copied.
                     let strip = if !shared && phys::frame_refs(frame) > 1 { PTE_W } else { 0 };
-                    *pte = frame | (flags & !strip) | (*pte & (PTE_DEVICE | paging::PTE_PCD | paging::PTE_PWT));
-                    cpu::invlpg(va);
+                    let new = frame | (flags & !strip) | (old & (PTE_DEVICE | paging::PTE_PCD | paging::PTE_PWT));
+                    *pte = new;
+                    if old != new {
+                        take_away |= old & !new & (PTE_P | PTE_W | PTE_U) != 0 || new & PTE_NX != 0 && old & PTE_NX == 0;
+                        cpu::invlpg(va);
+                    }
                 });
             }
         }
-        crate::mm::tlb::flush_user(root, start, end);
+        if take_away {
+            d.flush = Some((root, start, end));
+        }
         Ok(())
     }
 
@@ -714,11 +794,19 @@ impl AddressSpace {
     /// `madvise(MADV_DONTNEED)`: drop the pages; they are re-created on the next
     /// touch (zero-filled for anonymous memory, from the file otherwise).
     pub fn discard(&mut self, start: u64, len: u64) -> Result<(), Errno> {
+        let mut d = Deferred::new();
+        self.discard_deferred(start, len, &mut d)?;
+        d.run();
+        Ok(())
+    }
+
+    /// `discard` with the shoot-down and frame release left to the caller.
+    pub fn discard_deferred(&mut self, start: u64, len: u64, d: &mut Deferred) -> Result<(), Errno> {
         let (start, end) = Self::check_range(start, len)?;
         if self.vmas.range(..end).rev().take_while(|(_, v)| v.end > start).any(|(_, v)| v.locked) {
             return Err(EINVAL); // like Linux: MADV_DONTNEED on locked memory
         }
-        self.zap(start, end);
+        self.zap_deferred(start, end, &mut d.z);
         Ok(())
     }
 
