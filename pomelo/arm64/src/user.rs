@@ -87,6 +87,7 @@ pub fn boot(platform: &Platform) -> ! {
             crate::println!("arm64: starting {} as pid 1 on {} cpu(s), {}.{:03} ms after the counter started", init, crate::smp::online(), boot_us / 1000, boot_us % 1000);
             crate::inet::start();
             crate::drivers::gps::start();
+            crate::drivers::usb::start();
             crate::drivers::ir::start();
             crate::bluetooth::start();
             crate::touch::start();

@@ -111,6 +111,8 @@ pub struct Platform {
     pub pm: Option<Region>,
     /// BCM2835 VideoCore mailbox (property channel: frame buffer, board information): drivers/vcfb.rs.
     pub mbox: Option<Region>,
+    /// The DesignWare USB 2.0 OTG host (`brcm,bcm2708-usb`, Raspberry Pi 1-3): drivers/usb.rs.
+    pub usb: Option<Region>,
     /// SDHCI controllers of the tree (Arasan / BCM2711 EMMC2 / BCM2712 SDIO / generic): see `SdhciDesc`.
     pub sdhci: [SdhciDesc; MAX_SDHCI],
     pub nsdhci: usize,
@@ -500,6 +502,10 @@ impl<'a> Probe<'a> {
             if self.p.pm.is_none() {
                 self.p.pm = reg(0);
             }
+        } else if fdt::has_string(n.compatible, b"brcm,bcm2708-usb") || fdt::has_string(n.compatible, b"brcm,bcm2835-usb") {
+            if self.p.usb.is_none() {
+                self.p.usb = reg(0);
+            }
         } else if fdt::has_string(n.compatible, b"brcm,bcm2835-mbox") {
             if self.p.mbox.is_none() {
                 self.p.mbox = reg(0);
@@ -694,6 +700,7 @@ pub fn probe(fdt: &Fdt) -> Result<Platform, Error> {
             timer_freq: 0,
             pm: None,
             mbox: None,
+            usb: None,
             sdhci: [SdhciDesc {
                 region: Region { start: 0, len: 0 },
                 kind: SdhciKind::Bcm2835,

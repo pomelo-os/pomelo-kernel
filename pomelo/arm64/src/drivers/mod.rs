@@ -16,6 +16,7 @@ pub mod sdhci;
 pub mod sdio;
 pub mod sdhost;
 pub mod snd;
+pub mod usb;
 pub mod vcfb;
 pub mod virtio;
 pub mod virtio_net;
@@ -144,6 +145,7 @@ pub fn probe(p: &Platform) -> Option<String> {
     }
     snd::probe(p.virtio_mmio);
     gps::probe(p);
+    usb::probe(p);
     ir::probe(p);
     crate::bluetooth::probe(p);
     wlan::probe(p); // WiFi: only the wifi.mock= test backend until the SD host driver hands over a Broadcom SDIO card

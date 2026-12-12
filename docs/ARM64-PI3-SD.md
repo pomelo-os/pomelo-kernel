@@ -1,7 +1,7 @@
 # Pomelo arm64:樹莓派 3(B / B+ / Zero 2 W)的 SD 卡包
 
 這是 Pomelo 的 arm64 核心,加上 **HDMI 文字主控台**:開機日誌(記憶體、CPU、8 項自我測試)會畫在螢幕上。
-**從沒在實體板子上跑過**,只在 QEMU(`raspi3b`)測過。沒有 USB 鍵盤驅動,所以螢幕上只能看開機日誌,不能打字。
+**從沒在實體板子上跑過**,只在 QEMU(`raspi3b`)測過。**第二版加了 USB 主控制器和 USB 鍵盤驅動(只在 QEMU 測過)**:接上 USB 鍵盤就能在螢幕上的 shell 打字。
 
 適用:Raspberry Pi 3 Model B / B+、Zero 2 W(BCM2837)。Pi 1 / Zero 請用 arm32 那包(`docs/ARM32-PI1-SD.md`)。
 
@@ -36,11 +36,19 @@ diskutil eject /dev/diskN
 ## 開機後你會看到什麼
 1. 先是**彩虹方塊**(韌體畫的,證明卡與韌體正常)。
 2. 之後螢幕變成黑底白字(1024x768),印核心日誌:`mem:`、`cpu:`、`vcfb: 1024x768 frame buffer …`、`arm64: selftest 1/8 … 8/8 summary: ok`。
-3. 日誌滿了會往下環狀覆蓋(最舊的行被蓋掉),不會捲動。
+3. 約 1~3 秒後會出現幾行 `usb:`(見下),最後是 `root@pomelo-arm64:~#`。
+4. 日誌滿了會往下環狀覆蓋(最舊的行被蓋掉),不會捲動。
+
+## USB 鍵盤
+* 鍵盤請插 Pi 3 的任一個 USB 孔(Pi 3 的 USB 孔都接在 LAN9514 集線器後面)。開機後等 `usb:` 那幾行出現再打字。
+* 正常會看到:`usb: DesignWare core … root port high speed`、`usb: address 1 … class 9 high speed`(集線器)、`usb: hub 1: 5 port(s)`、`usb: address N … HID boot keyboard`、`usb: enumeration done … 1 keyboard(s), typing works`。
+* 低速/全速的鍵盤要透過集線器的 split transaction,這一段**從沒在真機上跑過**(QEMU 的模擬集線器是全速,測不到)。失敗時 `usb:` 行會寫出停在哪一步和 hcint 暫存器值,請整段拍下來。
+* 支援:HID 開機協定鍵盤、Shift、Ctrl+字母、CapsLock(沒有 LED)、方向鍵、Delete、長按重複。不支援:滑鼠、無線接收器以外的複合裝置、熱插拔(要開機前就插好)。
 
 ## 請拍照回報
 * 有彩虹但之後沒文字:韌體跑了,核心沒到畫面;告訴我(最好接序列線看 `uart_2ndstage` 的訊息)。
-* 有文字:拍下整個畫面,特別是 `selftest` 那幾行是 `ok` 還是 `FAIL`。
+* 有文字:拍下整個畫面,特別是 `selftest` 那幾行和所有 `usb:` 行。
+* 試著打字:打 `ls` 按 Enter,看有沒有回應;沒反應就拍 `usb:` 行。
 * 欠壓閃電:先處理電源。
 
 ## 重新產生這個包

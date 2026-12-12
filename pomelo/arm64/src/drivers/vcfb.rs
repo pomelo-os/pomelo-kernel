@@ -105,6 +105,7 @@ pub fn init(p: &Platform) {
         return;
     }
     let Ok(mb) = crate::mm::paging::ioremap(mbox.start, mbox.len.max(0x24)) else { return };
+    MB.store(mb, Ordering::Release);
     let msg = MSG.0.get() as *mut u32;
     let req: [u32; 26] = [
         26 * 4, 0,
@@ -142,6 +143,23 @@ pub fn init(p: &Platform) {
     crate::console::replay(put_locked);
     ON.store(true, Ordering::Release);
     crate::println!("vcfb: {}x{} frame buffer at {:#x} (pitch {}, {} KiB), text console on HDMI", WIDTH, HEIGHT, fb_phys, pitch, size / 1024);
+}
+
+static MB: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Ask the firmware to power a device (property tag 0x28001: 3 = the USB host controller) and wait for it.  After `init`, one caller at a time.
+pub fn power_on(device: u32) -> bool {
+    let mb = MB.load(Ordering::Acquire);
+    if mb == 0 {
+        return false;
+    }
+    let msg = MSG.0.get() as *mut u32;
+    let req: [u32; 8] = [32, 0, 0x0002_8001, 8, 0, device, 3, 0];
+    for i in 0..32 {
+        unsafe { write_volatile(msg.add(i), req.get(i).copied().unwrap_or(0)) };
+    }
+    let phys = crate::mm::paging::kernel_virt_to_phys(msg as u64);
+    mailbox(mb, msg, phys) && unsafe { read_volatile(msg.add(6)) } & 1 != 0
 }
 
 fn clear_row(f: &Fb, row: u32) {

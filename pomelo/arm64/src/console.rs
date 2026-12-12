@@ -214,8 +214,39 @@ pub fn take_rx() {
     RX_TAKEN.store(true, Ordering::Release);
 }
 
-/// One received byte, if any (the PL011 receive FIFO, polled).
+/// Bytes typed on another input device (the USB keyboard, drivers/usb.rs): read before the UART's own.
+static KBD: crate::sync::Spinlock<([u8; 256], usize, usize)> = crate::sync::Spinlock::new(([0; 256], 0, 0));
+
+/// Queue a byte typed on a keyboard for the tty (dropped when 256 bytes are waiting).
+pub fn push_rx(b: u8) {
+    let mut k = KBD.lock();
+    let (h, t) = (k.1, k.2);
+    if (t + 1) % 256 != h {
+        k.0[t] = b;
+        k.2 = (t + 1) % 256;
+    }
+}
+
+fn kbd_pending() -> bool {
+    let k = KBD.lock();
+    k.1 != k.2
+}
+
+fn kbd_pop() -> Option<u8> {
+    let mut k = KBD.lock();
+    if k.1 == k.2 {
+        return None;
+    }
+    let b = k.0[k.1];
+    k.1 = (k.1 + 1) % 256;
+    Some(b)
+}
+
+/// One received byte, if any (the keyboard queue, then the PL011 receive FIFO, polled).
 pub fn getc() -> Option<u8> {
+    if let Some(b) = kbd_pop() {
+        return Some(b);
+    }
     let base = BASE.load(Ordering::Acquire);
     if base == 0 || RX_TAKEN.load(Ordering::Relaxed) {
         return None;
@@ -258,6 +289,9 @@ pub fn first_rx() {
 }
 
 pub fn rx_ready() -> bool {
+    if kbd_pending() {
+        return true;
+    }
     let base = BASE.load(Ordering::Acquire);
     if AUX.load(Ordering::Relaxed) {
         return base != 0 && !RX_TAKEN.load(Ordering::Relaxed) && rd(base, AUX_LSR) & LSR_RX != 0;
