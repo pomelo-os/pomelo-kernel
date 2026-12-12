@@ -43,9 +43,12 @@ Pi 2 (v1.1, ARMv7) and the 32-bit-only models are not covered either; the Pi 2 v
   ("when there is one").  The device-tree path only prints the size.
 * The Pi 1 B+ / Zero / CM1 differ from the A+ in board-level wiring only, not in the SoC: not tried.
 
-## Putting it on an SD card (untried)
-FAT partition with `bootcode.bin`, `start.elf`, `fixup.dat` (Broadcom firmware: `pomelo/tools/arm64-pi-fetch.sh` downloads and checks them; they are not part of
-this repository) and `out/arm32/kernel.img`.  Serial adapter (3.3 V) on GPIO14 (pin 8, board TX) / GPIO15 (pin 10, board RX) / ground, 115200 8N1.
+## Putting it on an SD card (untried on a board)
+`./make-pi1-package.sh FWDIR` builds `out/arm32/pomelo-arm32-pi1-sd.zip`: a 128 MiB MBR + FAT32 disk image, the same files for copying onto a card,
+SHA256SUMS and a README for writing it from a Mac (`docs/ARM32-PI1-SD.md`).  FWDIR holds Broadcom's `bootcode.bin start.elf fixup.dat LICENCE.broadcom`
+(raspberrypi/firmware tag 1.20260915, sha256-pinned in `pomelo/tools/arm64-pi-firmware.sha256`; not in the repository, and the zip is not committed).
+Checked: the zip unpacks, SHA256SUMS match, the image has one bootable FAT32 (LBA) partition at sector 2048, `fsck.fat` finds no error, and `kernel.img` read back
+from the image is byte-identical to the build.  A serial adapter (3.3 V) on GPIO14/15 is needed to see anything: this phase has no LED or HDMI output.
 `make-pi-image.sh` is for the arm64 images and was not adapted.
 
 ## Next steps, if this goes on
