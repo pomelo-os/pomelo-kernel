@@ -5,7 +5,8 @@
 //!  2: trap entry/exit, SBI timer interrupts, Sv39 identity gigapages.
 //!  3: physical frame allocator, 4 KiB page tables, U-mode processes with their own page table, Linux-numbered
 //!     system calls (write 64, exit 93, getpid 172), user page faults that kill only the process.
-//! Limits: RAM is assumed to be 256 MiB at 0x8000_0000 (the DTB is not parsed yet); one hart; no scheduler.
+//!  4: RAM size from the DTB, frame free list; a process's frames are returned when it exits or is killed.
+//! Limits: one hart; no scheduler.
 #![no_std]
 #![no_main]
 
@@ -259,18 +260,89 @@ extern "C" fn trap_handler(f: &mut Frame) {
 }
 
 // ---- memory ----------------------------------------------------------------------------------------------------
-const RAM_LIMIT: usize = 0x8f00_0000; // frames below this; the DTB sits at 0x8fe0_0000 on a 256 MiB machine
+static RAM_LIMIT: AtomicUsize = AtomicUsize::new(0x8f00_0000); // replaced from the DTB in rv64_main
 static NEXT_FRAME: AtomicUsize = AtomicUsize::new(0);
-static FRAMES: AtomicUsize = AtomicUsize::new(0);
+static FRAMES: AtomicUsize = AtomicUsize::new(0);      // frames currently in use
+static FREE_HEAD: AtomicUsize = AtomicUsize::new(0);   // intrusive free list: first word of a free frame = next
+const MAX_TRACK: usize = 16;
+static mut TRACK: [usize; MAX_TRACK] = [0; MAX_TRACK];
+static TRACK_N: AtomicUsize = AtomicUsize::new(0);
+static TRACKING: AtomicUsize = AtomicUsize::new(0);
 
 fn alloc_frame() -> usize {
-    let mut p = NEXT_FRAME.load(Ordering::SeqCst);
-    if p == 0 { p = (core::ptr::addr_of!(__stack_top) as usize + 0xfff) & !0xfff; }
-    if p + 4096 > RAM_LIMIT { let _ = writeln!(Uart, "out of frames"); poweroff(); }
-    NEXT_FRAME.store(p + 4096, Ordering::SeqCst);
+    let head = FREE_HEAD.load(Ordering::SeqCst);
+    let p = if head != 0 {
+        FREE_HEAD.store(unsafe { (head as *const usize).read() }, Ordering::SeqCst);
+        head
+    } else {
+        let mut p = NEXT_FRAME.load(Ordering::SeqCst);
+        if p == 0 { p = (core::ptr::addr_of!(__stack_top) as usize + 0xfff) & !0xfff; }
+        if p + 4096 > RAM_LIMIT.load(Ordering::SeqCst) { let _ = writeln!(Uart, "out of frames"); poweroff(); }
+        NEXT_FRAME.store(p + 4096, Ordering::SeqCst);
+        p
+    };
     FRAMES.fetch_add(1, Ordering::SeqCst);
     unsafe { core::ptr::write_bytes(p as *mut u8, 0, 4096) };
+    if TRACKING.load(Ordering::SeqCst) != 0 {
+        let n = TRACK_N.fetch_add(1, Ordering::SeqCst);
+        if n >= MAX_TRACK { let _ = writeln!(Uart, "process frame list full"); poweroff(); }
+        unsafe { (&raw mut TRACK as *mut usize).add(n).write(p) };
+    }
     p
+}
+
+fn free_frame(p: usize) {
+    unsafe { (p as *mut usize).write(FREE_HEAD.load(Ordering::SeqCst)) };
+    FREE_HEAD.store(p, Ordering::SeqCst);
+    FRAMES.fetch_sub(1, Ordering::SeqCst);
+}
+
+/// Returns every frame the current process allocated (tables, code, stack, root) to the free list.
+fn free_process_frames() -> usize {
+    let n = TRACK_N.swap(0, Ordering::SeqCst);
+    TRACKING.store(0, Ordering::SeqCst);
+    for i in 0..n { free_frame(unsafe { (&raw const TRACK as *const usize).add(i).read() }); }
+    n
+}
+
+fn be32(p: usize) -> u32 { u32::from_be(unsafe { (p as *const u32).read_unaligned() }) }
+
+/// Minimal FDT walk: returns (base, size) of the first `memory*` node's first `reg` entry.
+fn dtb_memory(dtb: usize) -> Option<(u64, u64)> {
+    if be32(dtb) != 0xd00d_feed { return None; }
+    let st = dtb + be32(dtb + 8) as usize;
+    let strs = dtb + be32(dtb + 12) as usize;
+    let (mut ac, mut sc) = (2u32, 1u32);
+    let (mut depth, mut p, mut in_mem) = (0usize, st, false);
+    loop {
+        let tok = be32(p); p += 4;
+        match tok {
+            1 => {
+                let name = p as *const u8;
+                let mut n = 0; while unsafe { *name.add(n) } != 0 { n += 1; }
+                let nm = unsafe { core::slice::from_raw_parts(name, n) };
+                depth += 1;
+                in_mem = depth == 2 && nm.starts_with(b"memory");
+                p = (p + n + 1 + 3) & !3;
+            }
+            2 => { depth -= 1; in_mem = false; }
+            3 => {
+                let len = be32(p) as usize; let off = be32(p + 4) as usize; p += 8;
+                let pn = (strs + off) as *const u8;
+                let mut n = 0; while unsafe { *pn.add(n) } != 0 { n += 1; }
+                let pname = unsafe { core::slice::from_raw_parts(pn, n) };
+                if depth == 1 && pname == b"#address-cells" { ac = be32(p); }
+                if depth == 1 && pname == b"#size-cells" { sc = be32(p); }
+                if in_mem && pname == b"reg" && len >= ((ac + sc) * 4) as usize {
+                    let rd = |q: usize, c: u32| -> u64 { if c == 2 { ((be32(q) as u64) << 32) | be32(q + 4) as u64 } else { be32(q) as u64 } };
+                    return Some((rd(p, ac), rd(p + (ac * 4) as usize, sc)));
+                }
+                p = (p + len + 3) & !3;
+            }
+            4 => {}
+            _ => return None,
+        }
+    }
 }
 
 const V: u64 = 1; const R: u64 = 2; const W: u64 = 4; const X: u64 = 8; const U: u64 = 0x10; const A: u64 = 0x40; const D: u64 = 0x80;
@@ -315,6 +387,8 @@ fn enable_sv39() {
 /// Builds a process: its own root (kernel gigapages shared, no U bit), one code page, one stack page.
 fn spawn(start: *const u8, end: *const u8) -> ! {
     let len = end as usize - start as usize;
+    TRACK_N.store(0, Ordering::SeqCst);
+    TRACKING.store(1, Ordering::SeqCst);
     let root = alloc_frame();
     unsafe {
         let k = &raw const ROOT;
@@ -327,7 +401,7 @@ fn spawn(start: *const u8, end: *const u8) -> ! {
     map_page(root, USER_CODE, code, R | X | U);
     map_page(root, USER_STACK, stack, R | W | U);
     let pid = CUR_PID.fetch_add(1, Ordering::SeqCst) + 1;
-    let _ = writeln!(Uart, "spawn pid {} ({} bytes of code), frames used so far {}", pid, len, FRAMES.load(Ordering::SeqCst));
+    let _ = writeln!(Uart, "spawn pid {} ({} bytes of code), frames in use {}", pid, len, FRAMES.load(Ordering::SeqCst));
     let satp = (8usize << 60) | (root >> 12);
     let ktop = core::ptr::addr_of!(__stack_top) as usize;
     unsafe {
@@ -348,7 +422,9 @@ fn spawn(start: *const u8, end: *const u8) -> ! {
 
 extern "C" fn user_done() -> ! {
     let pid = CUR_PID.load(Ordering::SeqCst);
+    let freed = free_process_frames();
     let mut u = Uart;
+    let _ = writeln!(u, "pid {} reaped, {} frames returned, in use {}", pid, freed, FRAMES.load(Ordering::SeqCst));
     let k = KILLED.load(Ordering::SeqCst);
     let ok = match NEXT_PROG.load(Ordering::SeqCst) {
         1 => {
@@ -372,7 +448,8 @@ fn run_next() -> ! {
             0 => spawn(&raw const user_prog1_start, &raw const user_prog1_end),
             1 => spawn(&raw const user_prog2_start, &raw const user_prog2_end),
             _ => {
-                let ok = GOOD.load(Ordering::SeqCst) == 2;
+                let ok = GOOD.load(Ordering::SeqCst) == 2 && FRAMES.load(Ordering::SeqCst) == 0;
+                let _ = writeln!(Uart, "frames in use at end: {} (want 0)", FRAMES.load(Ordering::SeqCst));
                 let _ = writeln!(Uart, "{}", if ok { "rv64: phase 3 OK" } else { "rv64: phase 3 FAILED" });
                 poweroff()
             }
@@ -424,6 +501,18 @@ extern "C" fn rv64_main(hartid: usize, dtb: usize) -> ! {
     let _ = writeln!(u, "hart {} dtb {:#x} sstatus {:#x} satp {:#x}", hartid, dtb, sstatus, satp);
     let _ = writeln!(u, "SBI spec {}.{}", spec >> 24, spec & 0xffffff);
     let _ = writeln!(u, "rv64: phase 1 OK");
+    match dtb_memory(dtb) {
+        Some((base, size)) => {
+            // Frames stop below the DTB when it sits at the top of RAM (OpenSBI puts it there).
+            let end = base + size;
+            let lim = if (dtb as u64) < end && (dtb as u64) >= end - (4 << 20) { dtb as u64 & !0xfff } else { end };
+            // The kernel maps only 0x8000_0000..0xC000_0000 (one gigapage), so frames stop there on bigger machines.
+            let lim = lim.min(0xc000_0000);
+            RAM_LIMIT.store(lim as usize, Ordering::SeqCst);
+            let _ = writeln!(u, "DTB memory: base {:#x} size {} MiB, frames below {:#x}", base, size >> 20, lim);
+        }
+        None => { let _ = writeln!(u, "DTB memory: not found, using the 0x8f000000 fallback"); }
+    }
 
     // Phase 2: traps, timer interrupts, Sv39.
     unsafe { asm!("csrw stvec, {}", in(reg) trap_entry as *const () as usize) };
