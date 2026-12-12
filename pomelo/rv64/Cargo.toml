@@ -1,0 +1,29 @@
+[package]
+name = "pomelo-rv64"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Pomelo OS kernel, RISC-V RV64 port, phase 1 (S-mode boot under OpenSBI on QEMU virt)"
+
+[[bin]]
+name = "pomelo-rv64"
+path = "src/main.rs"
+test = false
+bench = false
+
+# A package of its own: neither the x86_64 kernel build nor the others see it.
+[workspace]
+
+[dependencies]
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+debug = true
+overflow-checks = true
+lto = true
+codegen-units = 1
