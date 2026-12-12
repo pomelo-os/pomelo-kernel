@@ -1,0 +1,18 @@
+[package]
+name = "pomelo-flash"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Writes OS images to SD cards / USB disks with safety checks and read-back verification (Linux host tool)"
+
+[[bin]]
+name = "pomelo-flash"
+path = "src/main.rs"
+
+# A package of its own; no dependencies.
+[workspace]
+[dependencies]
+
+[profile.release]
+opt-level = 2
+overflow-checks = true
