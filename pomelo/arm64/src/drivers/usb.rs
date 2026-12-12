@@ -376,18 +376,36 @@ fn core_up() -> Result<u8, &'static str> {
     if rd(HPRT) & (1 << 12) == 0 {
         wr(HPRT, hprt_safe() | 1 << 12);
     }
-    if !wait_for(2500, || rd(HPRT) & 1 != 0) {
-        return Err("nothing connected to the root port");
+    // The LAN9514 behind the root port needs time after power-on; reset it too early and the high-speed handshake fails, the link comes up
+    // at full speed and nothing works (seen on a Pi 3 B).  So: let it settle, and power-cycle the port when the link is not high speed.
+    msleep(500);
+    let mut speed = 3u8;
+    for attempt in 0..4 {
+        if !wait_for(2500, || rd(HPRT) & 1 != 0) {
+            return Err("nothing connected to the root port");
+        }
+        msleep(100);
+        wr(HPRT, hprt_safe() | 1 << 8);
+        msleep(60);
+        wr(HPRT, hprt_safe() & !(1 << 8));
+        msleep(30);
+        if wait_for(200, || rd(HPRT) & (1 << 2) != 0) {
+            speed = ((rd(HPRT) >> 17) & 3) as u8;
+            if speed == 0 {
+                break;
+            }
+        }
+        if attempt < 3 {
+            crate::println!("usb: root port came up {} (attempt {}), power-cycling it", if speed == 3 { "disabled" } else { SPEED[speed as usize % 3] }, attempt + 1);
+            wr(HPRT, hprt_safe() & !(1 << 12));
+            msleep(700);
+            wr(HPRT, hprt_safe() | 1 << 12);
+            msleep(300);
+        }
     }
-    msleep(100);
-    wr(HPRT, hprt_safe() | 1 << 8);
-    msleep(60);
-    wr(HPRT, hprt_safe() & !(1 << 8));
-    msleep(30);
-    if !wait_for(200, || rd(HPRT) & (1 << 2) != 0) {
+    if speed == 3 {
         return Err("root port did not enable after reset");
     }
-    let speed = ((rd(HPRT) >> 17) & 3) as u8;
     wr(HFIR, if speed == 0 { 7500 } else { 60000 });
     Ok(speed)
 }
@@ -704,7 +722,13 @@ extern "C" fn usb_thread() -> ! {
 fn run() {
     let Some((start, len)) = *CFG.lock() else { return };
     let t0 = crate::timer::now();
-    // No firmware power request: the Pi firmware leaves the USB core powered (the controller answers below), and the mailbox call spun long enough to trip the tick-stall watchdog.
+    // The firmware power request is kept: with it the root port came up at high speed on a Pi 3 B twice, without it (and without the settle time
+    // in core_up) once at full speed.  It spins for a few hundred ms, which the tick-stall watchdog may log once.
+    match crate::drivers::vcfb::power_on(3) {
+        Some(st) if st & 1 != 0 => {}
+        Some(st) => crate::println!("usb: the firmware answered the power request with state {:#x} (bit 0 = on) - trying anyway", st),
+        None => crate::println!("usb: the mailbox did not answer the power request - trying anyway"),
+    }
     let Ok(va) = crate::mm::paging::ioremap(start, len.min(0x1000).max(0x1000)) else {
         crate::println!("usb: cannot map the controller at {:#x}", start);
         return;
