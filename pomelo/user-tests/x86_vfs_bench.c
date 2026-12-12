@@ -14,14 +14,27 @@ static i64 now(void) { i64 ts[2]; sc(228, 1, (i64)ts, 0, 0); return ts[0] * 1000
 static volatile int phase, stopf, ready, finished;
 static volatile i64 ops[MAXT];
 static char stk[MAXT][16384] __attribute__((aligned(16)));
-#define NPH 5
+#define NPH 10
 static char snap[NPH][32768]; static int snapn[NPH];
-static const char *const PHN[NPH] = {"stat", "open+close", "statx", "access", "open-wronly+close"};
-static inline void op1(int ph) {
+static const char *const PHN[NPH] = {"stat", "open+close", "statx", "access", "open-wronly+close", "mmap+munmap", "mmap+touch+munmap", "mprotect", "brk", "thread create+exit+join"};
+static char cstk[MAXT][8192] __attribute__((aligned(16)));
+static volatile int ctid[MAXT];
+static inline void op1(int ph, int id) {
     char st[256];
     if (ph == 1) sc(262, -100, (i64)"/init", (i64)st, 0);
     else if (ph == 3) { register i64 r10 __asm__("r10") = 0x7ff; register i64 r8 __asm__("r8") = (i64)st; i64 r; __asm__ volatile("syscall" : "=a"(r) : "a"(332), "D"(-100L), "S"("/init"), "d"(0L), "r"(r10), "r"(r8) : "rcx", "r11", "memory"); }
     else if (ph == 4) sc(21, (i64)"/init", 4, 0, 0);
+    else if (ph == 6) { register i64 r10 __asm__("r10") = 0x22, r8 __asm__("r8") = -1, r9 __asm__("r9") = 0; i64 a; __asm__ volatile("syscall" : "=a"(a) : "a"(9), "D"(0L), "S"(65536L), "d"(3L), "r"(r10), "r"(r8), "r"(r9) : "rcx", "r11", "memory"); sc(11, a, 65536, 0, 0); }
+    else if (ph == 7) { register i64 r10 __asm__("r10") = 0x22, r8 __asm__("r8") = -1, r9 __asm__("r9") = 0; i64 a; __asm__ volatile("syscall" : "=a"(a) : "a"(9), "D"(0L), "S"(65536L), "d"(3L), "r"(r10), "r"(r8), "r"(r9) : "rcx", "r11", "memory"); for (int o = 0; o < 65536; o += 4096) *(volatile char *)(a + o) = 1; sc(11, a, 65536, 0, 0); }
+    else if (ph == 8) { static volatile i64 base[MAXT]; (void)base; sc(10, (i64)st & ~4095L, 4096, 3, 0); }
+    else if (ph == 10) {
+        ctid[id] = 1;
+        i64 r; register i64 r10 __asm__("r10") = (i64)&ctid[id]; register i64 r8 __asm__("r8") = 0;
+        __asm__ volatile("syscall\n test %%rax,%%rax\n jnz 1f\n mov $60,%%eax\n xor %%edi,%%edi\n syscall\n 1:"
+            : "=a"(r) : "a"(56), "D"(0x50f00L | 0x200000L | 0x1000000L), "S"(cstk[id] + 8192), "d"(0L), "r"(r10), "r"(r8) : "rcx", "r11", "memory");
+        if (r > 0) while (ctid[id]) sc(202, (i64)&ctid[id], 0, 1, 0);
+    }
+    else if (ph == 9) { i64 b = sc(12, 0, 0, 0, 0); sc(12, b + 4096, 0, 0, 0); sc(12, b, 0, 0, 0); }
     else { i64 fd = sc(257, -100, (i64)"/init", ph == 5 ? 1 : 0, 0); if (fd >= 0) sc(3, fd, 0, 0, 0); }
 }
 static void worker_body(int id) {
@@ -32,7 +45,7 @@ static void worker_body(int id) {
         __sync_fetch_and_add(&ready, 1);
         while (!stopf) {
             for (int i = 0; i < 64; i++) {
-                op1(ph);
+                op1(ph, id);
             }
             n += 64;
         }
@@ -72,7 +85,7 @@ void _start_c(void) {
           t0 = now();
           while (now() - t0 < 2000000000LL) {
               for (int i = 0; i < 64; i++) {
-                  op1(ph);
+                  op1(ph, id);
               }
               n += 64;
           }

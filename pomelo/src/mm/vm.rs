@@ -739,6 +739,11 @@ impl AddressSpace {
     }
 
     /// Is every byte of `[start, end)` private anonymous memory (what `MADV_FREE` accepts)?
+    /// Is every mapping that overlaps `[start, end)` anonymous (holes are fine)?  The range of a lock-free `munmap`.
+    pub fn range_is_anon_or_free(&self, start: u64, end: u64) -> bool {
+        self.vmas.range(..end).rev().take_while(|(_, v)| v.end > start).all(|(_, v)| matches!(v.backing, Backing::Anon))
+    }
+
     pub fn range_is_anon(&self, start: u64, end: u64) -> bool {
         let mut c = start;
         while c < end {

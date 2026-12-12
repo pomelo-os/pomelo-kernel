@@ -27,7 +27,7 @@ pub static DISABLED: core::sync::atomic::AtomicBool = core::sync::atomic::Atomic
 /// `fastoff=MASK` (decimal) turns single fast paths off, for bisecting: bit i = the i-th entry of `LIST`, bit 63 = the
 /// page-fault path.
 pub static OFF: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-const LIST: [u64; 46] = [0, 1, 24, 39, 96, 102, 104, 107, 108, 110, 111, 186, 201, 202, 228, 5, 8, 17, 18, 3, 63, 229, 97, 118, 120, 121, 124, 218, 95, 273, 309, 318, 99, 115, 100, 98, 79, 4, 6, 262, 2, 257, 332, 21, 269, 439];
+const LIST: [u64; 51] = [0, 1, 24, 39, 96, 102, 104, 107, 108, 110, 111, 186, 201, 202, 228, 5, 8, 17, 18, 3, 63, 229, 97, 118, 120, 121, 124, 218, 95, 273, 309, 318, 99, 115, 100, 98, 79, 4, 6, 262, 2, 257, 332, 21, 269, 439, 9, 10, 11, 12, 28];
 
 fn off(nr: u64) -> bool {
     LIST.iter().position(|&n| n == nr).is_some_and(|i| OFF.load(Ordering::Relaxed) & (1 << i) != 0)
@@ -36,7 +36,7 @@ fn off(nr: u64) -> bool {
 /// Does system call `nr` have a lock-free implementation?
 pub const fn bkl_free(nr: u64) -> bool {
     matches!(nr, 0 | 1 | 3 | 5 | 8 | 17 | 18 | 39 | 96 | 102 | 104 | 107 | 108 | 110 | 111 | 24 | 186 | 201 | 202 | 228
-            | 63 | 229 | 97 | 118 | 120 | 121 | 124 | 218 | 95 | 273 | 309 | 318 | 99 | 115 | 100 | 98 | 79 | 4 | 6 | 262 | 2 | 257 | 332 | 21 | 269 | 439)
+            | 63 | 229 | 97 | 118 | 120 | 121 | 124 | 218 | 95 | 273 | 309 | 318 | 99 | 115 | 100 | 98 | 79 | 4 | 6 | 262 | 2 | 257 | 332 | 21 | 269 | 439 | 9 | 10 | 11 | 12 | 28)
 }
 
 /// Try to run the system call in `tf.rax` without the big lock.  True = done (the frame is ready to return to user
@@ -141,6 +141,11 @@ fn run(me: &Arc<Thread>, tf: &TrapFrame) -> Option<u64> {
         // stat / lstat / newfstatat on a path of the in-memory tree (docs/lock-scaling/X86-BKL.md, section 12).
         4 => stat_path(me, u64::MAX, a0, a1, true),
         6 => stat_path(me, u64::MAX, a0, a1, false),
+        9 => mmap_anon(me, a0, a1, a2, tf.r10),
+        10 => mprotect_anon(me, a0, a1, a2),
+        11 => munmap_anon(me, a0, a1),
+        12 => brk(me, a0),
+        28 => madvise_anon(me, a0, a1, a2),
         332 => statx_path(me, a0, a1, a2, tf.r8),
         21 => access_path(me, u64::MAX, a0, a1, 0),
         269 => access_path(me, a0, a1, a2, 0),
@@ -326,6 +331,90 @@ fn run(me: &Arc<Thread>, tf: &TrapFrame) -> Option<u64> {
         5 => fstat(me, a0, a1),
         3 => close(me, a0),
         _ => None,
+    }
+}
+
+// ---- address space calls on anonymous memory (docs/lock-scaling/X86-BKL.md section 15) ------------------------------------------------
+// The address space has its own lock (`Process::mm`); page-table changes shoot down other CPUs' TLBs without the big lock (mm/tlb.rs).
+// Only private anonymous memory is handled here (file, device and shared mappings keep per-inode state and go the normal way); every
+// refusal happens before anything has changed, so the normal path can redo the call.
+
+/// `mmap(NULL or hint, len, prot, MAP_PRIVATE|MAP_ANONYMOUS[|MAP_NORESERVE|MAP_STACK])`, kernel-chosen address.
+fn mmap_anon(me: &Thread, _hint: u64, len: u64, prot: u64, flags: u64) -> Option<u64> {
+    const PRIVATE: u64 = 0x02;
+    const ANON: u64 = 0x20;
+    const OK: u64 = PRIVATE | ANON | 0x4000 /* NORESERVE */ | 0x2_0000 /* STACK */;
+    if flags & !OK != 0 || flags & (PRIVATE | ANON) != (PRIVATE | ANON) || len == 0 || len > crate::mm::vm::USER_MAX {
+        return None;
+    }
+    let len = crate::mm::paging::page_up(len)?;
+    let prot = crate::mm::vm::Prot::from_linux_wx(prot).ok()?;
+    let p = &me.proc;
+    let mut guard = p.mm.lock();
+    let mm = guard.as_mut()?;
+    if mm.lock_future() {
+        return None;
+    }
+    let start = mm.find_free(len)?;
+    if !super::vm_limit_ok(p, mm, len, prot.write()) {
+        return None;
+    }
+    mm.map(start, len, prot, crate::mm::vm::Backing::Anon).ok()
+}
+
+/// `[addr, addr+len)` rounded like the normal path: the start must be page aligned, the length is rounded up.
+fn page_range(addr: u64, len: u64) -> Option<(u64, u64)> {
+    if addr & 0xfff != 0 || len == 0 {
+        return None;
+    }
+    let end = addr.checked_add(crate::mm::paging::page_up(len)?).filter(|&e| e <= crate::mm::vm::USER_MAX)?;
+    Some((addr, end))
+}
+
+fn munmap_anon(me: &Thread, addr: u64, len: u64) -> Option<u64> {
+    let (start, end) = page_range(addr, len)?;
+    let mut guard = me.proc.mm.lock();
+    let mm = guard.as_mut()?;
+    if !mm.range_is_anon_or_free(start, end) {
+        return None;
+    }
+    mm.unmap(addr, len).ok().map(|_| 0)
+}
+
+fn mprotect_anon(me: &Thread, addr: u64, len: u64, prot: u64) -> Option<u64> {
+    let (start, end) = page_range(addr, len)?;
+    let prot = crate::mm::vm::Prot::from_linux_wx(prot).ok()?;
+    let mut guard = me.proc.mm.lock();
+    let mm = guard.as_mut()?;
+    if !mm.range_is_anon(start, end) {
+        return None;
+    }
+    mm.protect(addr, len, prot).ok().map(|_| 0)
+}
+
+/// `madvise(MADV_DONTNEED / MADV_FREE)` on a mapped anonymous range.
+fn madvise_anon(me: &Thread, addr: u64, len: u64, advice: u64) -> Option<u64> {
+    if advice != 4 && advice != 8 {
+        return None;
+    }
+    let (start, end) = page_range(addr, len)?;
+    let mut guard = me.proc.mm.lock();
+    let mm = guard.as_mut()?;
+    if !mm.range_is_anon(start, end) {
+        return None;
+    }
+    mm.discard(addr, end - addr).ok().map(|_| 0)
+}
+
+fn brk(me: &Thread, new: u64) -> Option<u64> {
+    let p = &me.proc;
+    let mut guard = p.mm.lock();
+    let mm = guard.as_mut()?;
+    let cur = mm.set_brk(0);
+    if new > cur && cur != 0 && !super::vm_limit_ok(p, mm, new - cur, true) {
+        Some(cur)
+    } else {
+        Some(mm.set_brk(new))
     }
 }
 
