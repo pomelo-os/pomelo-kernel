@@ -1,0 +1,28 @@
+[package]
+name = "pomelo-arm32"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Pomelo OS, 32-bit ARM port, phase 0: boot of the Raspberry Pi 1 / Zero class (BCM2835, ARM1176JZF-S, ARMv6) on QEMU raspi1ap; see docs/ARM32.md"
+
+[[bin]]
+name = "pomelo-arm32"
+path = "src/main.rs"
+test = false
+bench = false
+
+# A package of its own: neither the x86_64 kernel nor the arm64 kernel sees it.
+[workspace]
+
+# No dependencies.
+[dependencies]
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+debug = true
+overflow-checks = true

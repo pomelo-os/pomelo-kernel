@@ -1,0 +1,11 @@
+# armv6-none-eabi has no prebuilt standard library in the toolchain: core is built from the rust-src component
+# (RUSTC_BOOTSTRAP=1, see ../../build-arm32.sh).  Soft float: the VFP is not enabled by this phase.
+[build]
+target = "armv6-none-eabi"
+
+[unstable]
+build-std = ["core", "compiler_builtins"]
+build-std-features = ["compiler-builtins-mem"]
+
+[target.armv6-none-eabi]
+rustflags = ["-C", "target-cpu=arm1176jzf-s", "-C", "link-arg=-Tlinker.ld", "-C", "link-arg=--gc-sections"]

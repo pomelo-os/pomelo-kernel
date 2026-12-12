@@ -15,6 +15,7 @@ x86_64 and aarch64, and a small no-MMU kernel for RISC-V microcontrollers (ESP32
 |---|---|---|
 | x86_64 kernel (Linux ABI, SMP, ext4/FAT/NTFS, PomeloFS, IOMMU, TPM 2.0 ...) | `pomelo/src` | Builds. This tree is a snapshot **without** the x86 test suite and userland (see `BUILD.md`, "Not included"); the 2026-12-08 x86 changes were only compile-checked |
 | aarch64 kernel (user mode, networking, drivers, hardening) | `pomelo/arm64` | QEMU: 80 user-level cases (3683 checks), 19 boot cases, 9 Cortex-A53 cases |
+| ARMv6 32-bit boot test (Raspberry Pi 1 class, BCM2835), phase 0: serial, mailbox, timer, exceptions, MMU and caches; no processes | `pomelo/arm32`, `docs/ARM32.md` | QEMU `raspi1ap`: 10 checks x 6 runs; **never on a board** |
 | RV32 no-MMU kernel (PMP isolation) incl. ESP32-P4 bring-up, SMP, FPU, PSRAM policy | `pomelo/rv32` | QEMU `virt`: 486 cases in 7 modes. P4 register addresses are **unverified** |
 | RV32 storage stack (block layer, NOR/OTA, SD/MMC, PFS file system) | `pomelo/rv32/stor`, `nor-flash` | Against mocks and simulators only |
 | `jpeg-dec`, `h264-dec` (no_std, integer-only decoders) | top level | Host tests and fuzzing. `h264-dec` is Baseline/CAVLC only and **not conformance tested** |
@@ -28,9 +29,11 @@ Toolchain: Rust 1.99.0 stable, offline cargo. Details, targets and the exact pac
 ```sh
 ./build-kernel.sh            # x86_64 kernel
 ./build-arm64.sh             # aarch64 kernel -> out/arm64/Image
+./build-arm32.sh             # ARMv6 boot test (Pi 1 class) -> out/arm32/kernel.img
 ./build-rv32.sh              # RV32 kernel (add: --chip p4 --target riscv32imafc)
 
 ./run-arm64-tests.sh all     # needs qemu-system-aarch64
+./run-arm32-tests.sh         # needs qemu-system-arm
 ./run-rv32-tests.sh          # needs qemu-system-riscv32
 (cd jpeg-dec && cargo test --release --offline)
 tools/cross-check.sh         # every standalone crate for riscv32/aarch64/x86_64
