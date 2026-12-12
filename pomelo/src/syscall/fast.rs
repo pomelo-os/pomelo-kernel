@@ -27,7 +27,7 @@ pub static DISABLED: core::sync::atomic::AtomicBool = core::sync::atomic::Atomic
 /// `fastoff=MASK` (decimal) turns single fast paths off, for bisecting: bit i = the i-th entry of `LIST`, bit 63 = the
 /// page-fault path.
 pub static OFF: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-const LIST: [u64; 42] = [0, 1, 24, 39, 96, 102, 104, 107, 108, 110, 111, 186, 201, 202, 228, 5, 8, 17, 18, 3, 63, 229, 97, 118, 120, 121, 124, 218, 95, 273, 309, 318, 99, 115, 100, 98, 79, 4, 6, 262, 2, 257];
+const LIST: [u64; 46] = [0, 1, 24, 39, 96, 102, 104, 107, 108, 110, 111, 186, 201, 202, 228, 5, 8, 17, 18, 3, 63, 229, 97, 118, 120, 121, 124, 218, 95, 273, 309, 318, 99, 115, 100, 98, 79, 4, 6, 262, 2, 257, 332, 21, 269, 439];
 
 fn off(nr: u64) -> bool {
     LIST.iter().position(|&n| n == nr).is_some_and(|i| OFF.load(Ordering::Relaxed) & (1 << i) != 0)
@@ -36,7 +36,7 @@ fn off(nr: u64) -> bool {
 /// Does system call `nr` have a lock-free implementation?
 pub const fn bkl_free(nr: u64) -> bool {
     matches!(nr, 0 | 1 | 3 | 5 | 8 | 17 | 18 | 39 | 96 | 102 | 104 | 107 | 108 | 110 | 111 | 24 | 186 | 201 | 202 | 228
-            | 63 | 229 | 97 | 118 | 120 | 121 | 124 | 218 | 95 | 273 | 309 | 318 | 99 | 115 | 100 | 98 | 79 | 4 | 6 | 262 | 2 | 257)
+            | 63 | 229 | 97 | 118 | 120 | 121 | 124 | 218 | 95 | 273 | 309 | 318 | 99 | 115 | 100 | 98 | 79 | 4 | 6 | 262 | 2 | 257 | 332 | 21 | 269 | 439)
 }
 
 /// Try to run the system call in `tf.rax` without the big lock.  True = done (the frame is ready to return to user
@@ -141,6 +141,10 @@ fn run(me: &Arc<Thread>, tf: &TrapFrame) -> Option<u64> {
         // stat / lstat / newfstatat on a path of the in-memory tree (docs/lock-scaling/X86-BKL.md, section 12).
         4 => stat_path(me, u64::MAX, a0, a1, true),
         6 => stat_path(me, u64::MAX, a0, a1, false),
+        332 => statx_path(me, a0, a1, a2, tf.r8),
+        21 => access_path(me, u64::MAX, a0, a1, 0),
+        269 => access_path(me, a0, a1, a2, 0),
+        439 => access_path(me, a0, a1, a2, tf.r10),
         262 => {
             if tf.r10 & !0x100 != 0 {
                 return None; // AT_EMPTY_PATH and anything unusual: normal path
@@ -362,6 +366,32 @@ fn open_ro(me: &Thread, dirfd: u64, path: u64, flags: u64) -> Option<u64> {
 /// only if all of it lies in one mapped page (no fault handling here); a relative path against a directory descriptor is left to the
 /// normal path.  Declines (None) on every error: the normal path produces the errno.
 fn stat_path(me: &Thread, dirfd: u64, path: u64, out: u64, follow: bool) -> Option<u64> {
+    let st = with_path(me, dirfd, path, |base, p| crate::fs::stat_path_nowait(base, p, follow, &me.proc))?;
+    user_out(me, out, &st).then_some(0)
+}
+
+/// `statx` on a path (no AT_EMPTY_PATH): the same walk as `stat`, converted to `struct statx`.
+fn statx_path(me: &Thread, dirfd: u64, path: u64, flags: u64, out: u64) -> Option<u64> {
+    if flags & !(0x100 | 0x800 | 0x6000) != 0 {
+        return None; // AT_EMPTY_PATH and unknown flags: normal path (which also gives EINVAL)
+    }
+    let st = with_path(me, dirfd, path, |base, p| crate::fs::stat_path_nowait(base, p, flags & 0x100 == 0, &me.proc))?;
+    user_out(me, out, &super::statx_bytes(&st)).then_some(0)
+}
+
+/// `access`/`faccessat`/`faccessat2`: granted answers only (0); a refusal, an error or anything unusual goes to the normal path.
+fn access_path(me: &Thread, dirfd: u64, path: u64, mode: u64, flags: u64) -> Option<u64> {
+    if mode & !7 != 0 || flags & !0x200 != 0 {
+        return None; // AT_SYMLINK_NOFOLLOW, AT_EMPTY_PATH, bad mode: normal path
+    }
+    with_path(me, dirfd, path, |base, p| crate::fs::access_nowait(base, p, mode as u32, flags & 0x200 != 0, &me.proc))?;
+    Some(0)
+}
+
+/// Read a path from user memory (only if all of it lies in one mapped page, up to 255 bytes, no faults handled here) and call `f` with
+/// the base directory ("/" for absolute paths, the working directory for relative ones against `dirfd == AT_FDCWD`/`u64::MAX`).  A
+/// relative path against a directory descriptor is left to the normal path.
+fn with_path<R>(me: &Thread, dirfd: u64, path: u64, f: impl FnOnce(&str, &str) -> Option<R>) -> Option<R> {
     let room = (4096 - (path & 4095)) as usize;
     let mut buf = [0u8; 256];
     let n = room.min(buf.len());
@@ -370,15 +400,14 @@ fn stat_path(me: &Thread, dirfd: u64, path: u64, out: u64, follow: bool) -> Opti
     }
     let len = buf[..n].iter().position(|&b| b == 0)?;
     let p = core::str::from_utf8(&buf[..len]).ok()?;
-    let st = if p.starts_with('/') {
-        crate::fs::stat_path_nowait("/", p, follow, &me.proc)?
+    if p.starts_with('/') {
+        f("/", p)
     } else if dirfd == u64::MAX || dirfd as i32 == -100 {
         let base = me.proc.cwd.lock().clone();
-        crate::fs::stat_path_nowait(&base, p, follow, &me.proc)?
+        f(&base, p)
     } else {
-        return None;
-    };
-    user_out(me, out, &st).then_some(0)
+        None
+    }
 }
 
 fn user_out(me: &Thread, addr: u64, data: &[u8]) -> bool {

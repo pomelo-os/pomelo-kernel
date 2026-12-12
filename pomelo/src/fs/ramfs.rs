@@ -1445,8 +1445,24 @@ pub fn lookup_nowait(base: &str, path: &str, follow: bool) -> Option<Arc<Inode>>
 
 /// `may_read` for the lock-free open: may the caller read `inode`?
 pub fn may_read_quick(inode: &Inode, proc: &crate::task::Process) -> bool {
+    may_quick(inode, proc, MAY_READ)
+}
+
+/// `permission` with the caller's effective ids, read from `proc` in place.
+pub fn may_quick(inode: &Inode, proc: &crate::task::Process, want: u32) -> bool {
     let c = proc.cred.lock();
-    allowed(inode, c.euid, |g| c.in_group(g), MAY_READ)
+    allowed(inode, c.euid, |g| c.in_group(g), want)
+}
+
+/// `access(2)` permission check for the lock-free path: the real ids, or the effective ones with `AT_EACCESS`.  False means "not
+/// allowed" and the caller declines, so the normal path produces the errno.
+pub fn access_quick(inode: &Inode, proc: &crate::task::Process, want: u32, eaccess: bool) -> bool {
+    let c = proc.cred.lock();
+    if eaccess {
+        allowed(inode, c.euid, |g| c.in_group(g), want)
+    } else {
+        allowed(inode, c.ruid, |g| g == c.rgid || c.groups.contains(&g), want)
+    }
 }
 
 /// Allocation-free variant of [`lookup_nowait`] for the commonest case (docs/lock-scaling/X86-BKL.md, section 12): every name is

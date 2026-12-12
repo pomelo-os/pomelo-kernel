@@ -274,11 +274,36 @@ pub fn stat_path_nowait(base: &str, path: &str, follow: bool, proc: &crate::task
     Some(stat_inode(&inode))
 }
 
+/// `access`/`faccessat` for the lock-free path: Some(()) only when the walk succeeds and the permission is granted; every other outcome
+/// (including a refusal, which needs the exact errno) declines.  Same pre-checks as [`stat_path_nowait`].
+pub fn access_nowait(base: &str, path: &str, want: u32, eaccess: bool, proc: &crate::task::Process) -> Option<()> {
+    if path.is_empty() {
+        return None;
+    }
+    let from_root = base == "/" && (path.starts_with("sys") || path.starts_with("proc"));
+    if path.starts_with("/proc") || base.starts_with("/proc") || path.starts_with("/sys") || base.starts_with("/sys") || path.contains("..") || from_root {
+        return None;
+    }
+    if crate::task::current_root().is_some() {
+        return None;
+    }
+    let inode = ramfs::lookup_quick(base, path, true, proc, None)?;
+    if inode.disk.as_ref().is_some_and(|l| l.fs.as_fuse().is_some()) {
+        return None;
+    }
+    ramfs::access_quick(&inode, proc, want, eaccess).then_some(())
+}
+
 /// `open(O_RDONLY)` of a regular file of the in-memory tree for the lock-free path (syscall/fast.rs).  Same refusals as
 /// [`stat_path_nowait`], plus: anything but a plain regular file without a disk backing and seals, a file of 32 MiB or more (the
 /// prefetch hook looks at those), and no read permission.  The returned file is exactly what `File::open` would have made.
 pub fn open_nowait(base: &str, path: &str, flags: u32, proc: &crate::task::Process) -> Option<Arc<File>> {
-    if path.is_empty() || flags & !O_CLOEXEC != 0 {
+    // Access mode, close-on-exec, append, truncate and "create" (which only counts when the file exists: a new name declines).
+    if path.is_empty() || flags & !(O_ACCMODE | O_CLOEXEC | O_APPEND | O_TRUNC | O_CREAT | O_EXCL) != 0 || flags & O_ACCMODE == 3 || flags & O_EXCL != 0 {
+        return None;
+    }
+    let writing = flags & O_ACCMODE != 0;
+    if flags & O_TRUNC != 0 && !writing {
         return None;
     }
     let from_root = base == "/" && (path.starts_with("sys") || path.starts_with("proc"));
@@ -293,8 +318,24 @@ pub fn open_nowait(base: &str, path: &str, flags: u32, proc: &crate::task::Proce
     if !matches!(inode.kind, Kind::File(_)) || inode.disk.is_some() || inode.seals.load(Ordering::Relaxed) != 0 || inode.size() >= (32 << 20) {
         return None;
     }
-    if !ramfs::may_read_quick(&inode, proc) {
+    let mut want = if flags & O_ACCMODE != O_WRONLY { ramfs::MAY_READ } else { 0 };
+    if writing || flags & O_TRUNC != 0 {
+        want |= ramfs::MAY_WRITE;
+    }
+    if !ramfs::may_quick(&inode, proc, want) {
         return None;
+    }
+    if writing {
+        // Same checks as `File::open`; a set-uid/set-gid file (its bits would have to be cleared) and every refusal take the normal path.
+        if inode.perm.load(Ordering::Relaxed) & 0o6000 != 0
+            || ramfs::check_writable_fs(&inode).is_err()
+            || ramfs::check_attr_flags(&inode, true, flags & O_APPEND != 0, flags & O_TRUNC != 0).is_err()
+        {
+            return None;
+        }
+        if flags & O_TRUNC != 0 {
+            ramfs::truncate(&inode, 0).ok()?; // last step that can fail: nothing is undone after it
+        }
     }
     Some(File::new(Node::Inode(inode), flags, full))
 }

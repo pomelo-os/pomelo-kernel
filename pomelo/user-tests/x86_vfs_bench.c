@@ -14,7 +14,16 @@ static i64 now(void) { i64 ts[2]; sc(228, 1, (i64)ts, 0, 0); return ts[0] * 1000
 static volatile int phase, stopf, ready, finished;
 static volatile i64 ops[MAXT];
 static char stk[MAXT][16384] __attribute__((aligned(16)));
-static char snap[4][65536]; static int snapn[4];
+#define NPH 5
+static char snap[NPH][32768]; static int snapn[NPH];
+static const char *const PHN[NPH] = {"stat", "open+close", "statx", "access", "open-wronly+close"};
+static inline void op1(int ph) {
+    char st[256];
+    if (ph == 1) sc(262, -100, (i64)"/init", (i64)st, 0);
+    else if (ph == 3) { register i64 r10 __asm__("r10") = 0x7ff; register i64 r8 __asm__("r8") = (i64)st; i64 r; __asm__ volatile("syscall" : "=a"(r) : "a"(332), "D"(-100L), "S"("/init"), "d"(0L), "r"(r10), "r"(r8) : "rcx", "r11", "memory"); }
+    else if (ph == 4) sc(21, (i64)"/init", 4, 0, 0);
+    else { i64 fd = sc(257, -100, (i64)"/init", ph == 5 ? 1 : 0, 0); if (fd >= 0) sc(3, fd, 0, 0, 0); }
+}
 static void worker_body(int id) {
     char st[144];
     for (;;) {
@@ -23,8 +32,7 @@ static void worker_body(int id) {
         __sync_fetch_and_add(&ready, 1);
         while (!stopf) {
             for (int i = 0; i < 64; i++) {
-                if (ph == 1) sc(262, -100, (i64)"/init", (i64)st, 0);
-                else { i64 fd = sc(257, -100, (i64)"/init", 0, 0); if (fd >= 0) sc(3, fd, 0, 0, 0); }
+                op1(ph);
             }
             n += 64;
         }
@@ -51,7 +59,7 @@ void _start_c(void) {
         __asm__ volatile("syscall\n test %%rax,%%rax\n jnz 1f\n and $-16,%%rsp\n call worker_c\n hlt\n 1:"
             : "=a"(ret) : "a"(56), "D"(0x50f00), "S"(stk[k] + 16384), "d"(0), "r"(r10), "r"(r8) : "rcx", "r11", "memory");
     }
-    for (int ph = 1; ph <= 2; ph++) {
+    for (int ph = 1; ph <= NPH; ph++) {
         snapn[ph - 1] = 0;
         stopf = 0; ready = 0; finished = 0;
         phase = ph;
@@ -64,8 +72,7 @@ void _start_c(void) {
           t0 = now();
           while (now() - t0 < 2000000000LL) {
               for (int i = 0; i < 64; i++) {
-                  if (ph == 1) sc(262, -100, (i64)"/init", (i64)st, 0);
-                  else { i64 fd = sc(257, -100, (i64)"/init", 0, 0); if (fd >= 0) sc(3, fd, 0, 0, 0); }
+                  op1(ph);
               }
               n += 64;
           }
@@ -73,13 +80,13 @@ void _start_c(void) {
         i64 dt = now() - t0;
         while (finished < cpus - 1) sc(24, 0, 0, 0, 0);
         i64 tot = 0; for (int i = 0; i < cpus; i++) tot += ops[i];
-        out(ph == 1 ? "VFSBENCH stat ops/s " : "VFSBENCH open+close ops/s "); num(tot * 1000000000LL / dt); out("\n");
+        out("VFSBENCH "); out(PHN[ph - 1]); out(" ops/s "); num(tot * 1000000000LL / dt); out("\n");
         snapn[ph - 1] = read_prof(snap[ph - 1], sizeof snap[0]);
         phase = 0; stopf = 0; ready = 0;
         for (volatile int w = 0; w < 1000000; w++) ;
         // workers wait for phase != ph; they leave when phase changes
     }
-    for (int p = 0; p < 2; p++) { out(p == 0 ? "PROF after stat\n" : "PROF after open\n"); sc(1, 1, (i64)snap[p], snapn[p], 0); }
+    for (int p = 0; p < NPH; p++) { out("PROF after "); out(PHN[p]); out("\n"); sc(1, 1, (i64)snap[p], snapn[p], 0); }
     out("VFSBENCH DONE\n");
     sc(231, 0, 0, 0, 0);
 }

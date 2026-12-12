@@ -1182,6 +1182,11 @@ fn sys_statx(p: &Process, dirfd: u64, path: u64, flags: u64, buf: u64) -> SysRes
         let base = at_base(p, dirfd)?;
         fs::stat_path(&base, &path, flags & AT_SYMLINK_NOFOLLOW == 0)?
     };
+    uwrite(p, buf, &statx_bytes(&st)).map(|_| 0)
+}
+
+/// The `struct statx` (256 bytes) for a `struct stat` (144 bytes); shared with the lock-free path in fast.rs.
+pub(super) fn statx_bytes(st: &[u8; 144]) -> [u8; 256] {
     let u64_at = |o: usize| u64::from_le_bytes(st[o..o + 8].try_into().unwrap());
     let u32_at = |o: usize| u32::from_le_bytes(st[o..o + 4].try_into().unwrap());
     let mut x = [0u8; 256];
@@ -1208,7 +1213,7 @@ fn sys_statx(p: &Process, dirfd: u64, path: u64, flags: u64, buf: u64) -> SysRes
     put32(&mut x, 132, minor(rdev));
     put32(&mut x, 136, major(dev));
     put32(&mut x, 140, minor(dev));
-    uwrite(p, buf, &x).map(|_| 0)
+    x
 }
 
 /// `fallocate(2)`: allocation is lazy here, so mode 0 only has to make the file at least

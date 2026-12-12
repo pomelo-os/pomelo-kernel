@@ -70,7 +70,7 @@ void _start_c(void) {
       sc(11, m, 4096, 0, 0); }
     // non-root user
     sc(80, (i64)"/", 0, 0, 0); sc(90, (i64)"/t/d", 0700, 0, 0);
-    if (sc(105, 1000, 0, 0, 0) == 0) { both("user ok", "/t/f"); both("user denied dir", "/t/d/g"); both("user nx", "/t/nx/secret"); r = sc(105, 0, 0, 0, 0); out("setuid back: "); num(r); out("\n"); }
+    if (sc(117, 1000, 1000, 0, 0) == 0) { both("user ok", "/t/f"); both("user denied dir", "/t/d/g"); both("user nx", "/t/nx/secret"); r = sc(117, 0, 0, 0, 0); out("setuid back: "); num(r); out("\n"); }
     else { out("setuid: skipped\n"); }
     // rename race: a stat of /r/a is 0 (size 5) or ENOENT, nothing else
     { i64 ret; register i64 r10 __asm__("r10") = 0, r8 __asm__("r8") = 0; char *top = stack + sizeof stack;
