@@ -190,6 +190,8 @@ fn boot_main(boot: arch::pvh::BootInfo) -> ! {
         on(f.smap),
         on(f.umip)
     );
+    arch::spec::init(boot.arg("spec"));
+    println!("{}", arch::spec::summary());
     if boot.arg("fbmap") == Some("uc") {
         drivers::display::FB_UNCACHED.store(true, core::sync::atomic::Ordering::Relaxed);
     }

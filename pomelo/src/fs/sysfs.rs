@@ -136,6 +136,9 @@ fn build(generation_no: u64, devs: Arc<Vec<DeviceInfo>>) -> Tree {
     }
     sfile(&mut t, "/sys/devices/system/cpu/offline", "");
     sfile(&mut t, "/sys/devices/system/cpu/kernel_max", &last.to_string());
+    for (name, text) in crate::arch::spec::vulnerabilities() {
+        sfile(&mut t, &format!("/sys/devices/system/cpu/vulnerabilities/{name}"), &text);
+    }
     cpu_and_node_dirs(&mut t);
     // Transparent huge pages ("THP-lite": 512 contiguous frames per 2 MiB fault, 4 KiB PTEs; see mm::vm::THP_MODE).
     {

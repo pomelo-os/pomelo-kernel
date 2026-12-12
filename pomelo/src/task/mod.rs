@@ -1451,7 +1451,17 @@ fn switch_in(next: &Arc<Thread>) -> u64 {
     sched::cpu_enter(cpu, next.vr.load(Ordering::Relaxed), sched::weight(next.nice.load(Ordering::Relaxed), next.policy.load(Ordering::Relaxed)), now);
     paging::pat_sync();
     unsafe {
-        tlb::load_root(next.proc.cr3.load(Ordering::Relaxed));
+        let root = next.proc.cr3.load(Ordering::Relaxed);
+        if root != cpu::read_cr3() && root != paging::kernel_root() {
+            // Trust domain of the process: its effective uid, and whether it is sandboxed (seccomp / no_new_privs).  A cred lock held
+            // elsewhere gives the key that always differs, so the barrier is taken (never skipped on a guess).
+            let key = match next.proc.cred.try_lock() {
+                Some(c) => (c.euid as u64) << 2 | (next.proc.no_new_privs.load(Ordering::Relaxed) as u64) << 1 | next.proc.has_seccomp.load(Ordering::Relaxed) as u64,
+                None => u64::MAX,
+            };
+            crate::arch::spec::switch_barrier(cpu, key);
+        }
+        tlb::load_root(root);
         cpu::wrmsr(cpu::MSR_FS_BASE, next.fs_base.load(Ordering::Relaxed));
         cpu::wrmsr(cpu::MSR_KERNEL_GS_BASE, next.gs_base.load(Ordering::Relaxed));
         gdt::set_tls(core::array::from_fn(|i| next.tls32[i].load(Ordering::Relaxed)));

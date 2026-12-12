@@ -16,6 +16,7 @@ pub mod pic;
 pub mod pvh;
 pub mod serial;
 pub mod smp;
+pub mod spec;
 pub mod splash_draw;
 pub mod smbios;
 pub mod uefi;

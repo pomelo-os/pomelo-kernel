@@ -144,6 +144,7 @@ extern "C" fn ap_main() -> ! {
         cpu::enable_global_pages();
         cpu::write_cr3(paging::kernel_root());
         cpu::harden();
+        super::spec::per_cpu();
         super::xsave::init_ap();
         gdt::load_area(AP_AREA.load(Ordering::Acquire) as *mut gdt::CpuArea);
     }
